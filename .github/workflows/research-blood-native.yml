@@ -1,0 +1,86 @@
+name: Blood research native
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'prototype-blood-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: blood-native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [compiler-smoke, application-native]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pinned compiler and native test gate
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          BLOOD_TOOLCHAIN: local
+          NO_COLOR: '1'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          tmp=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXX")
+          export BLOOD_CACHE_DIR="$tmp/cache"
+          export BLOOD_CC=$(command -v clang)
+          test -x "$BLOOD_CC"
+          version=$("$BLOOD_CC" -dumpversion)
+          test "${version%%.*}" -ge 16
+          evidence="$RUNNER_TEMP/blood-evidence"
+          mkdir -p "$tmp/toolchain" "$evidence"
+          file="$tmp/blood-0.0.23-linux-x86_64.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --max-time 180 --output "$file" https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          printf '%s  %s\n' 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a "$file" | sha256sum --check | tee "$evidence/archive-check.txt"
+          tar --extract --gzip --file "$file" --directory "$tmp/toolchain" --no-same-owner --no-same-permissions
+          blood="$tmp/toolchain/blood"
+          test -x "$blood"
+          {
+            git rev-parse HEAD
+            uname -m
+            ldd --version | sed -n '1p'
+            "$BLOOD_CC" --version
+            "$blood" --version
+            sha256sum "$blood"
+          } | tee "$evidence/identity.txt"
+          if [ "$LANE" = compiler-smoke ]; then
+            cd "$tmp"
+            "$blood" new smoke
+            cd smoke
+            expected=1
+          else
+            cd "$GITHUB_WORKSPACE"
+            test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
+            "$blood" pkg lock
+            expected=$(cat expected-native-tests.txt)
+            [[ "$expected" =~ ^[1-9][0-9]*$ ]]
+          fi
+          "$blood" check 2>&1 | tee "$evidence/check.txt"
+          "$blood" lint 2>&1 | tee "$evidence/lint.txt"
+          "$blood" test main.blood --engine native 2>&1 | tee "$evidence/native-tests.txt"
+          python3 - "$evidence/native-tests.txt" "$expected" <<'PY'
+          import pathlib,re,sys
+          rows=re.findall(r'(?m)^ok listed=(\d+) picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=(\d+) refused=(\d+)\s*$',pathlib.Path(sys.argv[1]).read_text())
+          expected=int(sys.argv[2])
+          if len(rows)!=1 or tuple(map(int,rows[0]))!=(expected,expected,expected,expected,0,0,0):
+              raise SystemExit(f'native test count mismatch: {rows}, expected={expected}')
+          print(f'Expected/listed/picked/executed/passed: {expected}; failed/skipped/refused: 0')
+          PY
+      - name: Preserve research evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: blood-${{ matrix.lane }}-${{ github.sha }}
+          path: ${{ runner.temp }}/blood-evidence/
+          if-no-files-found: warn
+          retention-days: 7
