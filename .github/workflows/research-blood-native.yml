@@ -72,9 +72,9 @@ jobs:
           import pathlib,re,sys
           rows=re.findall(r'(?m)^ok listed=(\d+) picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=(\d+) refused=(\d+)\s*$',pathlib.Path(sys.argv[1]).read_text())
           expected=int(sys.argv[2])
-          if len(rows)!=1 or tuple(map(int,rows[0]))!=(expected,expected,expected,expected,0,0,0):
-              raise SystemExit(f'native test count mismatch: {rows}, expected={expected}')
-          print(f'Expected/listed/picked/executed/passed: {expected}; failed/skipped/refused: 0')
+          if len(rows)!=1 or tuple(map(int,rows[0]))!=(0,expected,expected,expected,0,0,0):
+              raise SystemExit(f'native run count mismatch: {rows}, expected={expected}; listed=0 in execution mode')
+          print(f'Expected/picked/executed/passed: {expected}; failed/skipped/refused: 0')
           PY
       - name: Preserve research evidence
         if: always()
