@@ -1,0 +1,1 @@
+Package { name: "mcp_admission", src: ".", caps: [], test_caps: [] }
