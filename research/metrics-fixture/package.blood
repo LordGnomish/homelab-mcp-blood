@@ -1,0 +1,1 @@
+Package { name: "metrics_fixture", src: ".", entry: "metrics_fixture.main", caps: [.Stdio], test_caps: [] }

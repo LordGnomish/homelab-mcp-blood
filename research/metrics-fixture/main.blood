@@ -1,0 +1,183 @@
+namespace metrics_fixture;
+
+priv const MAX_LINE: u64 = 65536
+priv const BAD: str = r#"{"error":"validation"}"#
+priv const UPSTREAM: str = r#"{"error":"upstream","status":502}"#
+priv const MALFORMED: str = r#"{"error":"malformed"}"#
+priv fn allowed(v: std.json.Value, names: [str]) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            if keys.len() > names.len() { return false }
+            for i in 0..keys.len() {
+                let found: bool = false
+                for j in 0..names.len() {
+                    if keys.get(i) == names[j] { found = true }
+                }
+                if !found { return false }
+                for j in 0..i {
+                    if keys.get(i)==keys.get(j) { return false }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn prefix_of(name: str, prefix: str) -> bool {
+    let a: [u8] = name
+    let b: [u8] = prefix
+    if b.len() > a.len() { return false }
+    for i in 0..b.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+// Rust str::trim follows Unicode White_Space, while Blood 0.0.23 trim is ASCII.
+priv fn whitespace_width(b: [u8], i: u64) -> u64 {
+    if i>=b.len() { return 0 }
+    let a=b[i]
+    if a==32 || (a>=9 && a<=13) { return 1 }
+    if i+1<b.len() && a==194 && (b[i+1]==133 || b[i+1]==160) { return 2 }
+    if i+2>=b.len() { return 0 }
+    let x=b[i+1]
+    let y=b[i+2]
+    if a==225 && x==154 && y==128 { return 3 }
+    if a==226 && x==128 && ((y>=128 && y<=138) || y==168 || y==169 || y==175) { return 3 }
+    if a==226 && x==129 && y==159 { return 3 }
+    if a==227 && x==128 && y==128 { return 3 }
+    0
+}
+priv fn trim_rust(v: str) -> str {
+    let b: [u8] = v
+    let lo: u64=0
+    let hi=b.len()
+    loop {
+        let w=whitespace_width(b,lo)
+        if w==0 || lo+w>hi { break }
+        lo=lo+w
+    }
+    loop {
+        if hi<=lo { break }
+        let start=hi-1
+        while start>lo && b[start]>=128 && b[start]<=191 { start=start-1 }
+        let w=whitespace_width(b,start)
+        if w==0 || start+w!=hi { break }
+        hi=start
+    }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+priv fn no_controls(v: str) -> bool {
+    let bytes: [u8] = v
+    for b in bytes {
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+priv fn names(args: std.json.Value, upstream: std.json.Value) -> str {
+    if !allowed(args,["prefix","limit"]) { return BAD }
+    let raw = field(args,"prefix")
+    let prefix: str = ""
+    if raw is .Null {} else {
+        if !raw.is_str() { return BAD }
+        prefix = trim_rust(raw.as_str() ?? "")
+    }
+    if prefix.len() > 128 || !no_controls(prefix) { return BAD }
+    let raw_limit = field(args,"limit")
+    let limit: i64 = 100
+    if raw_limit is .Null {} else {
+        let .Some(n)=raw_limit.as_i64() else { return BAD }
+        limit = n
+    }
+    if limit < 1 || limit > 500 { return BAD }
+    if !allowed(upstream,["status","data"]) { return UPSTREAM }
+    if (field(upstream,"status").as_str() ?? "") != "success" { return UPSTREAM }
+    let .List { items }=field(upstream,"data") else { return UPSTREAM }
+    if items.len()>2048 { return UPSTREAM }
+    let result: str = "["
+    let count: i64 = 0
+    for i in 0..items.len() {
+        if count == limit { break }
+        let v = items.get(i)
+        if v.is_str() {
+            let name=v.as_str() ?? ""
+            if prefix_of(name,prefix) {
+                if count>0 { result.push(",") }
+                result.push(std.json.encode(name))
+                count = count+1
+            }
+        }
+    }
+    result.push("]")
+    let answer: str = r#"{"count":"#
+    answer.push(std.json.encode(count))
+    answer.push(r#","metrics":"#)
+    answer.push(result)
+    answer.push("}")
+    answer
+}
+priv fn handle(bytes: [u8]) -> str {
+    if bytes.len() > MAX_LINE { return MALFORMED }
+    let parsed: Option<std.json.Value> = try {
+        std.bytes.validate_utf8(bytes)?
+        .Some(std.json.decode_value_bytes(bytes,16)?)
+    } catch { std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+    let .Some(v)=parsed else { return MALFORMED }
+    if !allowed(v,["arguments","fixture"]) || v.len()!=2 { return BAD }
+    names(field(v,"arguments"),field(v,"fixture"))
+}
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out(b"\n")?
+}
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk=std.bytes.Bytes.with_capacity(8192)
+    let line=std.bytes.Bytes.with_capacity(MAX_LINE)
+    let overflow: bool=false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            if overflow || line.len()>0 { emit(MALFORMED)? }
+            break
+        }
+        for i in 0..chunk.len() {
+            let b=chunk.view_of()[i]
+            if b=='\n' {
+                if overflow { emit(MALFORMED)? }
+                else { emit(handle(line.view_of()))? }
+                line.clear()
+                overflow=false
+            } else if !overflow {
+                if line.len()==MAX_LINE {
+                    overflow=true
+                    line.clear()
+                } else { line.push_byte(b) }
+            }
+        }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("fixture I/O failed"); 1 } }
+}
+test "prefix bytes" {
+    assert prefix_of("node_cpu","node_")
+    assert !prefix_of("Node_cpu","node_")
+    assert prefix_of("λmetric","λ")
+    assert !prefix_of("x","xyz")
+}
+test "projection preserves order and skips nonstrings" {
+    assert handle(b"{\"arguments\":{\"prefix\":\"node_\",\"limit\":2},\"fixture\":{\"status\":\"success\",\"data\":[12,\"node_z\",\"up\",\"node_a\",\"node_b\"]}}") == r#"{"count":2,"metrics":["node_z","node_a"]}"#
+}
+test "missing list not empty" {
+    assert handle(b"{\"arguments\":{},\"fixture\":{\"status\":\"success\"}}") == UPSTREAM
+}
+test "unknown field denied" {
+    assert handle(b"{\"arguments\":{\"endpoint\":\"x\"},\"fixture\":{\"status\":\"success\",\"data\":[]}}") == BAD
+}
+
+
+test "Rust whitespace parity" {
+    assert trim_rust(" fixture_　") == "fixture_"
+    assert trim_rust("  ") == ""
+    assert trim_rust("λmetric") == "λmetric"
+}

@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [compiler-smoke, application-native, stdio-fixture-native]
+        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -63,6 +63,21 @@ jobs:
             test -f package.blood && test -f main.blood && test -f stdio_conformance.py && test -f interactive_edges.py
             "$blood" pkg lock
             expected=4
+          elif [ "$LANE" = metrics-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/metrics-fixture"
+            test -f package.blood && test -f main.blood && test -f conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=5
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/metrics-test-discovery.txt"
+            python3 - "$evidence/metrics-test-discovery.txt" <<'PY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^metrics_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['Rust whitespace parity','missing list not empty','prefix bytes','projection preserves order and skips nonstrings','unknown field denied']
+          if names!=expected or not re.search(r'(?m)^ok listed=5 picked=5 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'metrics fixture discovery mismatch: {names!r}')
+          PY
           else
             cd "$GITHUB_WORKSPACE"
             test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
@@ -91,6 +106,20 @@ jobs:
             grep -Fxq "18 wire responses; 2 silent notifications" "$evidence/stdio-conformance.txt"
             timeout 30s python3 -I interactive_edges.py "$exe" | tee "$evidence/stdio-interactive.txt"
             grep -Fxq "277 additional wire assertions passed (includes 256 bounded ID responses)" "$evidence/stdio-interactive.txt"
+          elif [ "$LANE" = metrics-fixture-native ]; then
+            exe="$tmp/metrics-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/metrics-fixture-sha256.txt"
+            timeout 30s python3 -I conformance.py "$exe" | tee "$evidence/metrics-conformance.json"
+            python3 - "$evidence/metrics-conformance.json" <<'PY'
+          import json,pathlib,sys
+          result=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if result != {'total':118,'pass':118,'failures':[]}:
+              raise SystemExit(f'metrics conformance gate mismatch: {result!r}')
+          PY
           fi
       - name: Preserve research evidence
         if: always()
