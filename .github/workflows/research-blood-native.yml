@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native]
+        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -78,6 +78,21 @@ jobs:
           if names!=expected or not re.search(r'(?m)^ok listed=5 picked=5 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
               raise SystemExit(f'metrics fixture discovery mismatch: {names!r}')
           PY
+          elif [ "$LANE" = proxmox-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/proxmox-fixture"
+            test -f package.blood && test -f main.blood && test -f conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=8
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/proxmox-test-discovery.txt"
+            python3 - "$evidence/proxmox-test-discovery.txt" <<'PY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^proxmox_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['URL redaction unsupported fails closed','cluster projections and note groups','empty nodes','known fields include false zero and empty strings','no known data fails','nodes projection and omission','unexpected argument rejected','unknown tools']
+          if names!=expected or not re.search(r'(?m)^ok listed=8 picked=8 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'proxmox fixture discovery mismatch: {names!r}')
+          PY
           else
             cd "$GITHUB_WORKSPACE"
             test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
@@ -119,6 +134,20 @@ jobs:
           result=json.loads(pathlib.Path(sys.argv[1]).read_text())
           if result != {'total':118,'pass':118,'failures':[]}:
               raise SystemExit(f'metrics conformance gate mismatch: {result!r}')
+          PY
+          elif [ "$LANE" = proxmox-fixture-native ]; then
+            exe="$tmp/proxmox-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/proxmox-fixture-sha256.txt"
+            timeout 30s python3 -I conformance.py "$exe" | tee "$evidence/proxmox-conformance.json"
+            python3 - "$evidence/proxmox-conformance.json" <<'PY'
+          import json,pathlib,sys
+          result=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if result != {'total':342,'pass':342,'failures':[]}:
+              raise SystemExit(f'proxmox conformance gate mismatch: {result!r}')
           PY
           fi
       - name: Preserve research evidence
