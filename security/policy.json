@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "baseline_repository": "LordGnomish/homelab-mcp-blood",
+  "baseline_commit": "8ee66fd12814501024a7ca22f9c3acfcaf6a3ec0",
+  "baseline_tree": "b2c5b4ca207b1172254684195cbb8a516a1e82bc",
+  "baseline_readme_blob": "2a85c23ed7b9335de0ca7e150125b01131afbc3b",
+  "reviewed_manifests": {},
+  "native_sources_reviewed": false,
+  "compiler_reference": {
+    "status": "research reference only; compiler not installed or executed by this baseline",
+    "version": "0.0.23",
+    "release_url": "https://github.com/anomalyco/blood/releases/tag/v0.0.23",
+    "linux_amd64_archive_sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+  }
+}
