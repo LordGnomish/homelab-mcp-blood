@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native]
+        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -92,6 +92,24 @@ jobs:
           expected=['URL redaction unsupported fails closed','cluster projections and note groups','empty nodes','known fields include false zero and empty strings','no known data fails','nodes projection and omission','unexpected argument rejected','unknown tools']
           if names!=expected or not re.search(r'(?m)^ok listed=8 picked=8 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
               raise SystemExit(f'proxmox fixture discovery mismatch: {names!r}')
+          PY
+          elif [ "$LANE" = http-admission-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/http-admission-fixture"
+            test -f package.blood && test -f main.blood && test -f wire-admission-cases.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=89
+            printf '%s  %s\n' 9fd2c8beb656eeca07db3e606e30647be5b78117dd0570a9c85bb95c5f52f880 wire-admission-cases.json | sha256sum --check | tee "$evidence/http-admission-contract-check.txt"
+            sha256sum main.blood package.blood wire-admission-cases.json README.md | tee "$evidence/http-admission-fixture-sha256.txt"
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/http-admission-test-discovery.txt"
+            python3 - "$evidence/http-admission-test-discovery.txt" <<'PY'
+          import json,pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          contract=json.loads(pathlib.Path("wire-admission-cases.json").read_text())
+          names=re.findall(r'(?m)^mcp_http_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=sorted([c['name'] for c in contract['state_cases']+contract['header_cases']]+['finite trust gate matrix'])
+          if len(expected)!=89 or len(set(expected))!=89 or names!=expected or not re.search(r'(?m)^ok listed=89 picked=89 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'HTTP admission fixture discovery mismatch: {names!r}')
           PY
           else
             cd "$GITHUB_WORKSPACE"

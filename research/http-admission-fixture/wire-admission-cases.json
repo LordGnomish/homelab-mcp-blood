@@ -1,0 +1,1246 @@
+{
+  "reference_commit": "975519c139b3dd1c315767230f5d208bd7bd2100",
+  "state_cases": [
+    {
+      "name": "list_ready",
+      "overrides": {},
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 4,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "status_read",
+      "overrides": {
+        "method": 6
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 6,
+        "next_phase": 2,
+        "synthetic_read": 1
+      },
+      "extra": null
+    },
+    {
+      "name": "health_read",
+      "overrides": {
+        "method": 6,
+        "tool_class": 2
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 7,
+        "next_phase": 2,
+        "synthetic_read": 2
+      },
+      "extra": null
+    },
+    {
+      "name": "hidden_write",
+      "overrides": {
+        "method": 6,
+        "tool_class": 3
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32003,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "unknown_tool",
+      "overrides": {
+        "method": 6,
+        "tool_class": 4
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32601,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "unknown_zero_tool",
+      "overrides": {
+        "method": 6,
+        "tool_class": 0
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32601,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "hidden_write_schema_invalid",
+      "overrides": {
+        "method": 6,
+        "tool_class": 3,
+        "tool_schema_valid": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32003,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "unknown_schema_invalid",
+      "overrides": {
+        "method": 6,
+        "tool_class": 4,
+        "tool_schema_valid": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32601,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "bad_call_shape_precedes_lookup",
+      "overrides": {
+        "method": 6,
+        "tool_class": 3,
+        "call_params_valid": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32602,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "bad_read_schema",
+      "overrides": {
+        "method": 6,
+        "tool_schema_valid": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32602,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "unknown_method",
+      "overrides": {
+        "method": 9
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32601,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "timeout_outer",
+      "overrides": {
+        "timed_out": true,
+        "rate_limited": true
+      },
+      "expected": {
+        "http": 408,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "rate_limit_outer",
+      "overrides": {
+        "rate_limited": true
+      },
+      "expected": {
+        "http": 429,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": "retry_after"
+    },
+    {
+      "name": "unknown_route",
+      "overrides": {
+        "route": 0
+      },
+      "expected": {
+        "http": 404,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "get_mcp",
+      "overrides": {
+        "verb": 1
+      },
+      "expected": {
+        "http": 405,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "delete_mcp",
+      "overrides": {
+        "verb": 3
+      },
+      "expected": {
+        "http": 405,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "healthz_no_bearer",
+      "overrides": {
+        "route": 2,
+        "verb": 1,
+        "bearer_verified": false,
+        "credential_present": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 8,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "healthz_post",
+      "overrides": {
+        "route": 2,
+        "verb": 2
+      },
+      "expected": {
+        "http": 405,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "body_limit_rust",
+      "overrides": {
+        "body_bytes": 262145
+      },
+      "expected": {
+        "http": 413,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "body_limit_native",
+      "overrides": {
+        "body_bytes": 65537
+      },
+      "expected": {
+        "http": 413,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "body_limit_native_exact",
+      "overrides": {
+        "body_bytes": 65536,
+        "method": 6
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 6,
+        "next_phase": 2,
+        "synthetic_read": 1
+      },
+      "extra": null
+    },
+    {
+      "name": "empty_body",
+      "overrides": {
+        "body_bytes": 0
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "extract_bad_json",
+      "overrides": {
+        "extraction_status": 400
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "extract_wrong_content_type",
+      "overrides": {
+        "extraction_status": 415
+      },
+      "expected": {
+        "http": 415,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "extract_shape",
+      "overrides": {
+        "extraction_status": 422
+      },
+      "expected": {
+        "http": 422,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "extract_body_too_large",
+      "overrides": {
+        "extraction_status": 413
+      },
+      "expected": {
+        "http": 413,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "extract_unknown_failure",
+      "overrides": {
+        "extraction_status": 500
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "headers_ambiguous",
+      "overrides": {
+        "headers_unambiguous": false
+      },
+      "expected": {
+        "http": 403,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "host_invalid_utf8",
+      "overrides": {
+        "host_decoded": false
+      },
+      "expected": {
+        "http": 403,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "origin_invalid_utf8",
+      "overrides": {
+        "origin_decoded": false
+      },
+      "expected": {
+        "http": 403,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "bearer_missing",
+      "overrides": {
+        "credential_present": false
+      },
+      "expected": {
+        "http": 401,
+        "rpc": -32000,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": "www_bearer"
+    },
+    {
+      "name": "bearer_unverified",
+      "overrides": {
+        "bearer_verified": false
+      },
+      "expected": {
+        "http": 401,
+        "rpc": -32000,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": "www_bearer"
+    },
+    {
+      "name": "jsonrpc_version_invalid",
+      "overrides": {
+        "jsonrpc_two": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32600,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "session_unbound",
+      "overrides": {
+        "session_bound": false,
+        "method": 6
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32000,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "session_phase_invalid",
+      "overrides": {
+        "phase": 3,
+        "method": 6
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32000,
+        "body": 2,
+        "next_phase": 3,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "version_header_mismatch",
+      "overrides": {
+        "version_header": 2
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "version_header_legacy",
+      "overrides": {
+        "version_header": 1
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 4,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "init_old",
+      "overrides": {
+        "method": 1,
+        "phase": 0,
+        "session_bound": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 3,
+        "next_phase": 1,
+        "synthetic_read": 0
+      },
+      "extra": "protocol"
+    },
+    {
+      "name": "init_newer_selects_old",
+      "overrides": {
+        "method": 1,
+        "phase": 0,
+        "session_bound": false,
+        "requested_version": 2,
+        "version_header": 2
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 3,
+        "next_phase": 1,
+        "synthetic_read": 0
+      },
+      "extra": "protocol"
+    },
+    {
+      "name": "init_unknown_selects_old",
+      "overrides": {
+        "method": 1,
+        "phase": 0,
+        "session_bound": false,
+        "requested_version": 3
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 3,
+        "next_phase": 1,
+        "synthetic_read": 0
+      },
+      "extra": "protocol"
+    },
+    {
+      "name": "init_missing_version",
+      "overrides": {
+        "method": 1,
+        "phase": 0,
+        "session_bound": false,
+        "requested_version": 0
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32602,
+        "body": 2,
+        "next_phase": 0,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "init_bad_params",
+      "overrides": {
+        "method": 1,
+        "phase": 0,
+        "session_bound": false,
+        "initialize_params_valid": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32602,
+        "body": 2,
+        "next_phase": 0,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "init_repeat",
+      "overrides": {
+        "method": 1
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32600,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "initialized_accepted",
+      "overrides": {
+        "method": 2,
+        "phase": 1,
+        "id_kind": 0
+      },
+      "expected": {
+        "http": 202,
+        "rpc": 0,
+        "body": 0,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "initialized_bad_params",
+      "overrides": {
+        "method": 2,
+        "phase": 1,
+        "id_kind": 0,
+        "initialized_params_valid": false
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 1,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "initialized_with_id",
+      "overrides": {
+        "method": 2,
+        "phase": 1,
+        "id_kind": 1
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 1,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "initialized_preinit",
+      "overrides": {
+        "method": 2,
+        "phase": 0,
+        "id_kind": 0,
+        "session_bound": false
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 0,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "initialized_unbound",
+      "overrides": {
+        "method": 2,
+        "phase": 1,
+        "id_kind": 0,
+        "session_bound": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32000,
+        "body": 2,
+        "next_phase": 1,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "cancel_notification",
+      "overrides": {
+        "method": 3,
+        "id_kind": 0
+      },
+      "expected": {
+        "http": 202,
+        "rpc": 0,
+        "body": 0,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "cancel_explicit_null",
+      "overrides": {
+        "method": 3,
+        "id_kind": 2
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32601,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "cancel_with_id",
+      "overrides": {
+        "method": 3,
+        "id_kind": 1
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32601,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "cancel_bad_params",
+      "overrides": {
+        "method": 3,
+        "id_kind": 0,
+        "cancellation_params_valid": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32601,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "unknown_notification",
+      "overrides": {
+        "method": 9,
+        "id_kind": 0
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "call_notification_denied",
+      "overrides": {
+        "method": 6,
+        "id_kind": 0
+      },
+      "expected": {
+        "http": 400,
+        "rpc": 0,
+        "body": 1,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "null_id_call",
+      "overrides": {
+        "method": 6,
+        "id_kind": 2
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32600,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "invalid_id_call",
+      "overrides": {
+        "method": 6,
+        "id_kind": 3
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32600,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "replay_call",
+      "overrides": {
+        "method": 6,
+        "replay": true
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32600,
+        "body": 2,
+        "next_phase": 2,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "preinit_ping",
+      "overrides": {
+        "method": 4,
+        "phase": 0,
+        "session_bound": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": 0,
+        "body": 5,
+        "next_phase": 0,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "preinit_tools_list",
+      "overrides": {
+        "method": 5,
+        "phase": 0,
+        "session_bound": false
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32000,
+        "body": 2,
+        "next_phase": 0,
+        "synthetic_read": 0
+      },
+      "extra": null
+    },
+    {
+      "name": "preinit_tool_call",
+      "overrides": {
+        "method": 6,
+        "phase": 1
+      },
+      "expected": {
+        "http": 200,
+        "rpc": -32000,
+        "body": 2,
+        "next_phase": 1,
+        "synthetic_read": 0
+      },
+      "extra": null
+    }
+  ],
+  "header_cases": [
+    {
+      "name": "host_localhost",
+      "host": "localhost",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_case_port",
+      "host": " LOCALHOST:12345 ",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_ipv4",
+      "host": "127.0.0.1:8080",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_ipv6",
+      "host": "[::1]:4040",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_numeric_port_legacy",
+      "host": "localhost:999999",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_suffix_attack",
+      "host": "localhost.evil.invalid",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_bad_port",
+      "host": "localhost:notaport",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_empty_port",
+      "host": "localhost:",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_userinfo",
+      "host": "localhost@evil.invalid",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_path",
+      "host": "localhost/path",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "host_missing",
+      "host": "",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_loopback",
+      "host": "localhost",
+      "origin": "http://localhost:3000",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_missing",
+      "host": "localhost",
+      "origin": null,
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_case",
+      "host": "localhost",
+      "origin": " HTTP://LOCALHOST:3000 ",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_ipv6",
+      "host": "localhost",
+      "origin": "http://[::1]:3000",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_null",
+      "host": "localhost",
+      "origin": "null",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_empty",
+      "host": "localhost",
+      "origin": "",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_foreign",
+      "host": "localhost",
+      "origin": "http://example.invalid",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_https_not_default",
+      "host": "localhost",
+      "origin": "https://localhost:3000",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_userinfo",
+      "host": "localhost",
+      "origin": "http://localhost@evil.invalid",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_path",
+      "host": "localhost",
+      "origin": "http://localhost:3000/path",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_fragment",
+      "host": "localhost",
+      "origin": "http://localhost#x",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_query",
+      "host": "localhost",
+      "origin": "http://localhost?q=x",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "origin_internal_space",
+      "host": "localhost",
+      "origin": "http://localhost :3",
+      "bearer_scheme": "Bearer",
+      "expected": {
+        "http": 403,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "bearer_case",
+      "host": "localhost",
+      "origin": null,
+      "bearer_scheme": "bEaReR",
+      "expected": {
+        "http": 200,
+        "rpc": 0
+      }
+    },
+    {
+      "name": "bearer_wrong_scheme",
+      "host": "localhost",
+      "origin": null,
+      "bearer_scheme": "Basic",
+      "expected": {
+        "http": 401,
+        "rpc": -32000
+      }
+    },
+    {
+      "name": "bearer_empty_scheme",
+      "host": "localhost",
+      "origin": null,
+      "bearer_scheme": "",
+      "expected": {
+        "http": 401,
+        "rpc": -32000
+      }
+    },
+    {
+      "name": "bearer_extra_scheme_space",
+      "host": "localhost",
+      "origin": null,
+      "bearer_scheme": "Bearer ",
+      "expected": {
+        "http": 401,
+        "rpc": -32000
+      }
+    }
+  ],
+  "schema": "synthetic-http-admission-v1",
+  "baseline": {
+    "route": 1,
+    "verb": 2,
+    "timed_out": false,
+    "rate_limited": false,
+    "body_bytes": 128,
+    "extraction_status": 0,
+    "headers_unambiguous": true,
+    "host_decoded": true,
+    "origin_decoded": true,
+    "credential_present": true,
+    "bearer_verified": true,
+    "jsonrpc_two": true,
+    "method": 5,
+    "id_kind": 1,
+    "phase": 2,
+    "session_bound": true,
+    "replay": false,
+    "version_header": 0,
+    "requested_version": 1,
+    "initialize_params_valid": true,
+    "initialized_params_valid": true,
+    "cancellation_params_valid": true,
+    "call_params_valid": true,
+    "tool_class": 1,
+    "tool_schema_valid": true
+  },
+  "baseline_headers": {
+    "host": "localhost:8080",
+    "origin": null,
+    "bearer_scheme": "Bearer"
+  },
+  "matrix": {
+    "mask_bits": [
+      "headers_unambiguous",
+      "host_decoded",
+      "origin_decoded",
+      "credential_present",
+      "bearer_verified",
+      "jsonrpc_two",
+      "session_bound",
+      "not replay",
+      "call_params_valid",
+      "tool_schema_valid"
+    ],
+    "mask_min": 0,
+    "mask_max": 1023,
+    "method": 6,
+    "tool_classes": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "expected_synthetic_read": "tool_class if mask == 1023 and tool_class in [1,2], otherwise 0",
+    "assertions": 4096
+  },
+  "note": "These baseline flags are fictional trusted facts for tests only; they are not request data or production defaults."
+}

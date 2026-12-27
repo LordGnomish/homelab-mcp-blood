@@ -1,0 +1,1 @@
+Package { name: "mcp_http_fixture", src: ".", caps: [], test_caps: [] }
