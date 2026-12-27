@@ -1,0 +1,1 @@
+Package { name: "ha_state_fixture", src: ".", entry: "ha_state_fixture.main", caps: [.Stdio], test_caps: [] }
