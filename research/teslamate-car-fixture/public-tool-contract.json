@@ -1,0 +1,46 @@
+{
+  "source_commit": "975519c139b3dd1c315767230f5d208bd7bd2100",
+  "source_refs": [
+    {
+      "path": "crates/teslamate-mcp/src/client.rs",
+      "git_blob": "6210e9b71bc99ef563a8e1a8570d70b66daffea9"
+    },
+    {
+      "path": "crates/teslamate-mcp/src/main.rs",
+      "git_blob": "c489d258887faa22378271d9b2d63382bf27dd94"
+    },
+    {
+      "path": "crates/teslamate-mcp/src/tools.rs",
+      "git_blob": "f327e36f43a767252fb5925a1275fe7703eb90cc"
+    },
+    {
+      "path": "crates/teslamate-mcp/tests/postgres.rs",
+      "git_blob": "70114326da356d2b0db943407ecc1d3b497f77d2"
+    }
+  ],
+  "service": "teslamate-mcp",
+  "name": "get_car_status",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "car_id": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "required": [
+      "car_id"
+    ],
+    "additionalProperties": false
+  },
+  "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+  },
+  "sql_reference_sha256": "0aa53f7ba5523f8af7caf705f035d325b48b28f0d6576c5f362bbfdc4066c028",
+  "sql_reference_only": "\n            SELECT\n                c.id::int4 AS id,\n                c.name,\n                c.model,\n                p.battery_level,\n                p.usable_battery_level,\n                p.rated_battery_range_km::double precision AS rated_range_km,\n                p.est_battery_range_km::double precision AS est_range_km,\n                p.odometer::double precision AS odometer_km,\n                p.outside_temp::double precision AS outside_temp_c,\n                p.inside_temp::double precision AS inside_temp_c,\n                p.latitude::double precision AS latitude,\n                p.longitude::double precision AS longitude,\n                to_char(p.date AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS recorded_at_utc,\n                (SELECT s.state::text FROM states s WHERE s.car_id = c.id ORDER BY s.start_date DESC LIMIT 1) AS current_state\n            FROM cars c\n            LEFT JOIN LATERAL (\n                SELECT * FROM positions WHERE car_id = c.id ORDER BY date DESC LIMIT 1\n            ) p ON TRUE\n            WHERE c.id = $1\n            ",
+  "source_test": "every_tool_reads_as_a_select_only_role / compare_all_answers, ANSWERS get_car_status car1; 0 car_id validation in main.rs",
+  "fixture_boundary": "fabricated typed post-SQL row only, no query execution or real DB; no inference of freshness or trusted telemetry"
+}

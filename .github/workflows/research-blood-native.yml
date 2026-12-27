@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native, adguard-fixture-native, metrics-provider-fixture-native, modern-metric-fixture-native, ha-state-fixture-native, evcc-energy-fixture-native]
+        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native, adguard-fixture-native, metrics-provider-fixture-native, modern-metric-fixture-native, ha-state-fixture-native, evcc-energy-fixture-native, teslamate-car-fixture-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -203,6 +203,26 @@ jobs:
           if len(expected)!=21 or len(set(expected))!=21 or names!=expected or not re.search(r'(?m)^ok listed=21 picked=21 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
               raise SystemExit(f'evcc energy fixture discovery mismatch: {names!r}')
           PY_EVCC_DISCOVERY
+          elif [ "$LANE" = teslamate-car-fixture-native ]; then
+            src="$GITHUB_WORKSPACE/research/teslamate-car-fixture"
+            cd "$src"
+            sha256sum --check SHA256SUMS | tee "$evidence/teslamate-car-source-check.txt"
+            work="$tmp/teslamate-car-fixture"
+            mkdir -p "$work"
+            cp main.blood package.blood conformance.py framing_edges.py public-source-answer.json public-tool-contract.json shared-vectors.json "$work/"
+            cd "$work"
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=29
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/teslamate-car-test-discovery.txt"
+            python3 - "$evidence/teslamate-car-test-discovery.txt" <<'PY_TESLAMATE_DISCOVERY'
+          import json,pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^teslamate_car_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=sorted('car_'+r['name'] for r in json.loads(pathlib.Path('shared-vectors.json').read_text()))
+          if len(expected)!=29 or len(set(expected))!=29 or names!=expected or not re.search(r'(?m)^ok listed=29 picked=29 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'TeslaMate car fixture discovery mismatch: {names!r}')
+          PY_TESLAMATE_DISCOVERY
           else
             cd "$GITHUB_WORKSPACE"
             test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
@@ -403,6 +423,35 @@ jobs:
           if json.loads(lines[1])!=source or json.loads(lines[2])!=framing:
               raise SystemExit('evcc energy strict process conformance gate mismatch')
           PY_EVCC_RESULTS
+          elif [ "$LANE" = teslamate-car-fixture-native ]; then
+            exe="$tmp/teslamate-car-fixture-bin"
+            timeout --signal=TERM --kill-after=10s 180s "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock conformance.py framing_edges.py public-source-answer.json public-tool-contract.json shared-vectors.json "$exe" | tee "$evidence/teslamate-car-build-sha256.txt"
+            # Disposable network namespace: only down loopback, no default routes.
+            # No credentials or host-network fallback, even if namespace setup fails.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              test "$(ip -o link show | wc -l)" -eq 1
+              ip -o link show lo | grep -Eq "state DOWN"
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback down; IPv4/IPv6 default routes absent"
+              runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 30s python3 -I "$2/conformance.py" "$3"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 20s python3 -I "$2/framing_edges.py" "$3"
+            ' _ "$runner_user" "$PWD" "$exe" | tee "$evidence/teslamate-car-conformance.txt"
+            python3 - "$evidence/teslamate-car-conformance.txt" <<'PY_TESLAMATE_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=3 or lines[0]!='Disposable test namespace: loopback down; IPv4/IPv6 default routes absent':
+              raise SystemExit('TeslaMate car isolation evidence missing')
+          source={'total':29,'pass':29,'full_projections':12,'denials':17,'failures':[]}
+          framing={'framing_total':10,'framing_pass':10,'invalid_frames':9,'resync_projection':1,'failures':[]}
+          if json.loads(lines[1])!=source or json.loads(lines[2])!=framing:
+              raise SystemExit('TeslaMate car strict process conformance gate mismatch')
+          PY_TESLAMATE_RESULTS
           fi
       - name: Preserve research evidence
         if: always()
