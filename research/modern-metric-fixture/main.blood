@@ -1,0 +1,241 @@
+namespace modern_metric;
+priv const MAX_LINE: u64 = 65536
+priv const MAX_FIELDS: u64 = 32
+priv const VERSION: str = "2026-07-28"
+priv const PV: str = "io.modelcontextprotocol/protocolVersion"
+priv const CC: str = "io.modelcontextprotocol/clientCapabilities"
+priv const CI: str = "io.modelcontextprotocol/clientInfo"
+priv const META: str = r#"{"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"cave-metric-fixture-2026","version":"1.0"}},"#
+priv const DISCOVER: str = r#""supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":false}},"ttlMs":0,"cacheScope":"private""#
+priv const LIST: str = "\"tools\":[{\"name\":\"cave.metric_catalog.list\",\"description\":\"Synthetic canonical metrics label catalog with explicit fetch provenance and freshness\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"prefix\":{\"type\":[\"string\",\"null\"]},\"limit\":{\"type\":[\"integer\",\"null\"],\"minimum\":1,\"maximum\":500,\"default\":100}}},\"outputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"contract_version\":{\"const\":\"1.0\"},\"kind\":{\"const\":\"metric-catalog\"},\"capability_id\":{\"const\":\"capability:metric-catalog-list\"},\"request_id\":{\"type\":\"string\",\"pattern\":\"^request:[a-z0-9][a-z0-9-]{0,62}$$\"},\"as_of\":{\"type\":\"string\",\"format\":\"date-time\",\"pattern\":\"^\\\\d{4}-\\\\d{2}-\\\\d{2}T\\\\d{2}:\\\\d{2}:\\\\d{2}(\\\\.\\\\d{3})?Z$$\"},\"filter\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"prefix\":{\"type\":\"string\",\"maxLength\":128},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500}},\"required\":[\"prefix\",\"limit\"]},\"count\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":500},\"names\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"maxLength\":4096},\"maxItems\":500},\"provenance\":{\"$$ref\":\"#/$$defs/provenance\"},\"freshness\":{\"$$ref\":\"#/$$defs/freshness\"}},\"required\":[\"contract_version\",\"kind\",\"capability_id\",\"request_id\",\"as_of\",\"filter\",\"count\",\"names\",\"provenance\",\"freshness\"],\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$$id\":\"https://example.invalid/cave/domain/metric-catalog-1.0.schema.json\",\"$$defs\":{\"provenance\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"adapter_id\":{\"type\":\"string\",\"pattern\":\"^adapter:[a-z0-9][a-z0-9-]{0,62}$$\"},\"source_revision\":{\"type\":\"string\",\"pattern\":\"^(?:[0-9a-f]{40}|[0-9a-f]{64})$$\"},\"sample_id\":{\"type\":\"string\",\"pattern\":\"^sample:[a-z0-9][a-z0-9-]{0,62}$$\"},\"method\":{\"enum\":[\"observed\",\"derived\",\"estimated\",\"forecast\"]},\"environment\":{\"const\":\"synthetic\"}},\"required\":[\"adapter_id\",\"source_revision\",\"sample_id\",\"method\",\"environment\"]},\"freshness\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"state\":{\"enum\":[\"fresh\",\"stale\",\"unknown\",\"error\"]},\"observed_at\":{\"oneOf\":[{\"type\":\"string\",\"format\":\"date-time\",\"pattern\":\"^\\\\d{4}-\\\\d{2}-\\\\d{2}T\\\\d{2}:\\\\d{2}:\\\\d{2}(\\\\.\\\\d{3})?Z$$\"},{\"type\":\"null\"}]},\"received_at\":{\"oneOf\":[{\"type\":\"string\",\"format\":\"date-time\",\"pattern\":\"^\\\\d{4}-\\\\d{2}-\\\\d{2}T\\\\d{2}:\\\\d{2}:\\\\d{2}(\\\\.\\\\d{3})?Z$$\"},{\"type\":\"null\"}]},\"ttl_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000}},\"required\":[\"state\",\"observed_at\",\"received_at\",\"ttl_ms\"]}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}],\"ttlMs\":0,\"cacheScope\":\"private\""
+priv fn no_duplicates(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != values.len() || keys.len() > MAX_FIELDS { return false }
+            for i in 0..keys.len() {
+                for j in 0..i {
+                    if keys.get(i) == keys.get(j) { return false }
+                }
+                if !no_duplicates(values.get(i)) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if items.len() > MAX_FIELDS { return false }
+            for i in 0..items.len() {
+                if !no_duplicates(items.get(i)) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+priv fn allowed(v: std.json.Value, names: [str]) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let found: bool = false
+                for j in 0..names.len() {
+                    if keys.get(i) == names[j] { found = true }
+                }
+                if !found { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+priv fn text_field(v: std.json.Value, key: str) -> str {
+    field(v,key).as_str() ?? ""
+}
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+priv fn prefix_of(name: str, prefix: str) -> bool {
+    let a: [u8] = name
+    let b: [u8] = prefix
+    if b.len() > a.len() { return false }
+    for i in 0..b.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+// Rust str::trim follows Unicode White_Space, while Blood 0.0.23 trim is ASCII.
+priv fn whitespace_width(b: [u8], i: u64) -> u64 {
+    if i>=b.len() { return 0 }
+    let a=b[i]
+    if a==32 || (a>=9 && a<=13) { return 1 }
+    if i+1<b.len() && a==194 && (b[i+1]==133 || b[i+1]==160) { return 2 }
+    if i+2>=b.len() { return 0 }
+    let x=b[i+1]
+    let y=b[i+2]
+    if a==225 && x==154 && y==128 { return 3 }
+    if a==226 && x==128 && ((y>=128 && y<=138) || y==168 || y==169 || y==175) { return 3 }
+    if a==226 && x==129 && y==159 { return 3 }
+    if a==227 && x==128 && y==128 { return 3 }
+    0
+}
+priv fn trim_rust(v: str) -> str {
+    let b: [u8] = v
+    let lo: u64=0
+    let hi=b.len()
+    loop {
+        let w=whitespace_width(b,lo)
+        if w==0 || lo+w>hi { break }
+        lo=lo+w
+    }
+    loop {
+        if hi<=lo { break }
+        let start=hi-1
+        while start>lo && b[start]>=128 && b[start]<=191 { start=start-1 }
+        let w=whitespace_width(b,start)
+        if w==0 || start+w!=hi { break }
+        hi=start
+    }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+priv fn no_controls(v: str) -> bool {
+    let bytes: [u8] = v
+    for b in bytes {
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+priv fn valid_id(v: std.json.Value) -> bool {
+    if v.is_str() {
+        let s=v.as_str() ?? ""
+        if s.len()==0 || s.len()>64 { return false }
+        let b: [u8]=s
+        for x in b { if x<32 || x>126 { return false } }
+        return true
+    }
+    let .Some(n)=v.as_i64() else { return false }
+    n>=-9007199254740991 && n<=9007199254740991
+}
+priv fn envelope(id: str, member:str, body:str) -> str {
+    let s:str=r#"{"jsonrpc":"2.0""#
+    if id!="" { s.push(r#", "id":"#);s.push(id) }
+    s.push(",");s.push(std.json.encode(member));s.push(":");s.push(body);s.push("}");s
+}
+priv fn ok(id:str,body:str) -> str {
+    let s:str=META;s.push(body);s.push("}");envelope(id,"result",s)
+}
+priv fn err(id:str,code:i64,msg:str) -> str {
+    let s:str=r#"{"code":"#;s.push(std.json.encode(code));s.push(r#", "message":"#);s.push(std.json.encode(msg));s.push("}");envelope(id,"error",s)
+}
+priv fn bad(id:str)->str {err(id,-32602,"Invalid params")}
+priv fn invalid()->str {err("",-32600,"Invalid request")}
+priv fn version_err(id:str,requested:str)->str {
+    let s:str=r#"{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28"],"requested":"#
+    s.push(std.json.encode(requested));s.push("}}");envelope(id,"error",s)
+}
+priv fn tool_error(id:str)->str {ok(id,r#""content":[{"type":"text","text":"Invalid metric catalog arguments; supply a bounded prefix and integer limit 1–500"}],"isError":true"#)}
+priv fn catalog(args:std.json.Value, stale:bool, receipt:u64)->str {
+    if !(args is .Null) && !allowed(args,["prefix","limit"]) {return ""}
+    let raw=field(args,"prefix")
+    let prefix:str=""
+    if raw is .Null {} else {if !raw.is_str(){return ""};prefix=trim_rust(raw.as_str() ?? "")}
+    if prefix.len()>128 || !no_controls(prefix){return ""}
+    let rawlimit=field(args,"limit")
+    let limit:i64=100
+    if rawlimit is .Null {} else {let .Some(n)=rawlimit.as_i64() else{return ""};limit=n}
+    if limit<1 || limit>500{return ""}
+    let names:str="["
+    let count:i64=0
+    let fixed:Option<std.json.Value>=try{.Some(std.json.decode_value_bytes(b"[null,\"fixture_z\",\"other\",\"fixture_a\",\"Fixture_a\",false,\"fixture_z\",123]",16)?)}catch{std.json.Bad{..}=>.None}
+    let .Some(f)=fixed else{return ""}
+    let .List{items}=f else{return ""}
+    for i in 0..items.len(){
+        if count==limit{break}
+        let v=items.get(i)
+        if v.is_str(){let name=v.as_str() ?? "";if prefix_of(name,prefix){if count>0{names.push(",")};names.push(std.json.encode(name));count=count+1}}
+    }
+    names.push("]")
+    let s:str=r#"{"contract_version":"1.0","kind":"metric-catalog","capability_id":"capability:metric-catalog-list","request_id":"request:fixture-"#
+    s.push(std.json.encode(receipt));s.push(r#"","as_of":"#)
+    if stale {s.push(r#""2026-01-01T00:00:20Z""#)}else{s.push(r#""2026-01-01T00:00:10Z""#)}
+    s.push(r#", "filter":{"prefix":"#);s.push(std.json.encode(prefix));s.push(r#", "limit":"#);s.push(std.json.encode(limit));s.push(r#"},"count":"#);s.push(std.json.encode(count));s.push(r#", "names":"#);s.push(names)
+    s.push(r#", "provenance":{"adapter_id":"adapter:fixture-metrics","source_revision":"975519c139b3dd1c315767230f5d208bd7bd2100","sample_id":"sample:fixture-"#)
+    s.push(std.json.encode(receipt));s.push(r#"","method":"observed","environment":"synthetic"},"freshness":{"state":"#)
+    if stale{s.push(r#""stale""#)}else{s.push(r#""fresh""#)}
+    s.push(r#", "observed_at":"2026-01-01T00:00:08Z","received_at":"2026-01-01T00:00:09Z","ttl_ms":5000}}"#);s
+}
+@derive(Copy)
+priv struct Receipt { calls:u64, stale:bool }
+priv fn handle(mut r:Receipt,bytes:[u8])->str {
+    if bytes.len()>MAX_LINE{return invalid()}
+    let parsed:Option<std.json.Value>=try{std.bytes.validate_utf8(bytes)?;.Some(std.json.decode_value_bytes(bytes,16)?)}catch{std.Malformed{..}=>.None,std.json.Bad{..}=>.None}
+    let .Some(v)=parsed else{return err("",-32700,"Parse error")}
+    if !v.is_object() || !no_duplicates(v) || !allowed(v,["jsonrpc","id","method","params"]) || text_field(v,"jsonrpc")!="2.0" || !field(v,"method").is_str(){return invalid()}
+    if !has(v,"id"){return ""}
+    let iv=field(v,"id");if !valid_id(iv){return invalid()};let id=iv.encode()
+    let method=text_field(v,"method");let p=field(v,"params");let m=field(p,"_meta")
+    if method=="initialize"{return err(id,-32601,"Method not found; supported protocol 2026-07-28 uses server/discover")}
+    if !p.is_object() || !m.is_object() || !field(m,PV).is_str() || !field(m,CC).is_object(){return bad(id)}
+    if text_field(m,PV)!=VERSION{return version_err(id,text_field(m,PV))}
+    if has(m,CI){let ci=field(m,CI);if !ci.is_object() || !field(ci,"name").is_str() || !field(ci,"version").is_str(){return bad(id)}}
+    if method=="server/discover" || method=="tools/list"{
+        if !allowed(p,["_meta"]){return bad(id)}
+        if method=="server/discover"{return ok(id,DISCOVER)};return ok(id,LIST)
+    }
+    if method!="tools/call"{return err(id,-32601,"Method not found")}
+    if !allowed(p,["_meta","name","arguments"]) || text_field(p,"name").len()==0{return bad(id)}
+    let args=field(p,"arguments")
+    if has(p,"arguments") && !args.is_object(){return bad(id)}
+    if text_field(p,"name")!="cave.metric_catalog.list"{return err(id,-32602,"Unknown tool")}
+    let c=catalog(args,r.stale,r.calls+1);if c==""{return tool_error(id)}
+    r.calls=r.calls+1
+    let s:str=r#""content":[{"type":"text","text":"#;s.push(std.json.encode(c));s.push(r#"}],"structuredContent":"#);s.push(c);s.push(r#", "isError":false"#);ok(id,s)
+}
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if line.len() > 0 {
+        std.sys.Stdio.write_out(line)?
+        std.sys.Stdio.write_out(b"\n")?
+    }
+}
+priv fn serve(mut r:Receipt) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let line = std.bytes.Bytes.with_capacity(MAX_LINE)
+    let overflow: bool = false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            // stdio frames require a newline terminator. Never dispatch a partial EOF record.
+            if overflow || line.len() > 0 { emit(invalid())? }
+            break
+        }
+        for i in 0..chunk.len() {
+            let b = chunk.view_of()[i]
+            if b == '\n' {
+                if overflow {
+                    emit(invalid())?
+                } else {
+                    emit(handle(mut r,line.view_of()))?
+                }
+                line.clear()
+                overflow = false
+            } else if !overflow {
+                if line.len() == MAX_LINE {
+                    overflow = true
+                    line.clear()
+                } else {
+                    line.push_byte(b)
+                }
+            }
+        }
+    }
+}
+pub fn main()->u8 needs {std.sys.Stdio,std.sys.Env} {
+    let a=std.os.args()
+    if a.len()<2 || a[0]!="--protocol" || a[1]!=VERSION{return 2}
+    let receipt:bool=false;let stale:bool=false
+    for i in 2..a.len(){if a[i]=="--fixture-receipt" && !receipt{receipt=true}else if a[i]=="--synthetic-stale" && !stale{stale=true}else{return 2}}
+    let r=Receipt{calls:0,stale:stale}
+    try{serve(mut r)?;if receipt {let out:str=r#"{"protocol":"2026-07-28","synthetic_provider_calls":"#;out.push(std.json.encode(r.calls));out.push(r#", "network":false}"#);std.sys.Stdio.eprintln(out)};0}catch{e=>{std.sys.Stdio.eprintln("fixture I/O failed");1}}
+}
+test "malformed fails" {let r=Receipt{calls:0,stale:false};assert handle(mut r,b"{")==err("",-32700,"Parse error")}
+test "duplicate fails" {let r=Receipt{calls:0,stale:false};assert handle(mut r,b"{\"id\":1,\"id\":2}")==invalid()}
+test "untracked notification" {let r=Receipt{calls:0,stale:false};assert handle(mut r,b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\"}")=="";assert r.calls==0}

@@ -1,0 +1,1 @@
+Package { name: "modern_metric", src: ".", entry: "modern_metric.main", caps: [.Stdio, .Env], test_caps: [] }
