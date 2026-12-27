@@ -1,0 +1,26 @@
+# Blood synthetic end-to-end Metrics read-only provider fixture
+
+This research executable integrates a typed newline JSON-RPC/MCP stdio session, read-only tool registry, native Blood TCP client, strict synthetic HTTP response admission and the existing source-derived `list_metric_names` projection. It is not a production MCP server. It never uses a real Prometheus instance, production data, credentials, DNS, a provider URI, environment configuration or a LAN address. Only the literal IPv4 loopback endpoint `127.0.0.1:39073` and literal GET `/api/v1/label/__name__/values` are compiled into the fixture; the fake server binds only that endpoint in an isolated test. Do not start it alongside another service on that port or use it against an actual provider.
+
+## Proven source contract and boundaries
+
+Public Rust source `LordGnomish/homelab-mcp-rs` exact main `975519c139b3dd1c315767230f5d208bd7bd2100`, `crates/metrics-mcp/src/tools.rs` blob `3ba8554159db6f819959022fc237d1ffa567d2a1` (`list_metric_names`, lines 392–441), client blob `84338f1df47c45c5b84ca52c4d3c7079fe13aaa6`. The tool executes GET for name label values, trims optional prefix, validates optional limit 1–500 (100 default), filters strings in upstream order/case-sensitively, preserves duplicates and returns `count`+`metrics`. The checked-in `public-tool-contract.json` is byte-identical with the existing standalone fixture's source-derived contract. Prefix and limit validation occurs before any provider I/O. Initialization, strict input schema, replay bounds, unknown/write denial, fixed endpoint and absence of caller-provided fixture/body/auth/URI are enforced before dispatch. The stdio fixture protocol version is 2025-11-25; this is not parity with the Rust service's 2025-03-26 wire/Streamable HTTP behavior. Existing standalone projection, stdio and HTTP admission research packages are not replaced or weakened.
+
+The fake provider accepts one literal HTTP/1.1 GET with fixed Host/Accept/Connection headers and no authorization. Native HTTP response parser deliberately permits only 200 OK, CRLF framing, one each of Content-Type application/json, exact single bounded Content-Length and Connection close (case-insensitive names and content/connection values, canonical colon-space header syntax). Strict 8KiB header, 64KiB body and 72KiB raw frame, UTF-8/JSON depth 16, duplicate-key rejection and 2048 list item cap; no redirects, transfer/content encodings, unknown headers, trailing/truncated bytes or arbitrary response metadata. Connection timeout is 2s and receive deadline is absolute 2s using monotonic Clock + Poll with nonblocking recv. Native sends only a tiny fixed request; overall test subprocess is additionally time-bounded. All provider failures map to an opaque synthetic tool error, never a body or redirect target. Original Rust `reqwest` client supports more HTTP behavior and optional bearer auth, different bounds, and broader upstream response fields. Those are intentionally out of scope. Existing strict status/data-only fixture projection is preserved (unlike original broader Rust `take_list` behavior); real response redaction and full error contract are not claimed. Neither TLS, service identity, bearer-token policy, HTTP MCP service admission binding, production provider auth, event streaming, actual telemetry, release nor production controls are proven.
+
+## Build/reproduce
+
+Blood 0.0.23 (`#304e45c1`, store `#ce5d0f30`), official Linux x86-64 archive SHA-256 `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a`, locally verified Clang19. Use ephemeral environment with loopback-only fake provider and no real credentials or networks. No extra dependencies. Test package permits native `.Stdio`, `.Net`, `.Clock` capabilities; actual client source hard-codes numeric loopback, without DNS/env read. Pure unit tests have no capabilities.
+
+```sh
+blood pkg lock
+blood check
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test main.blood --engine native
+blood build --dev -o metrics-provider
+python3 -I provider_conformance.py ./metrics-provider
+```
+
+The Python runner creates a real isolated IPv4 loopback socket, feeds the actual native executable a typed MCP conversation, verifies exact GET bytes and number, and uses an independent source-derived oracle. Shared cases include all 114 previous projection vectors, transport denial/registry checks, malformed HTTP/JSON, bounded sizes, duplicate fields, fragments and delayed fake response. Actual native result: 4/4 pure tests, 148/148 response cases, exactly 112/112 expected provider GETs. Invalid arguments, malformed input, unsupported tools, pre-init and replay never dispatch. This is native evidence for a synthetic read-provider path, not operational parity or permission to replace Rust.
+
+The proposed hosted `metrics-provider-fixture-native` lane additionally executes the process conformance in a disposable network namespace containing only `lo`, with no IPv4/IPv6 default route, drops setup privileges and clears the subprocess environment. No fallback to host networking is allowed on the hosted lane. The local development container could exercise actual loopback but lacked permission to create a network namespace; the hosted isolation setup is pending its own run and must not be reported as locally proven.

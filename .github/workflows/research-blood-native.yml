@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native, adguard-fixture-native]
+        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native, adguard-fixture-native, metrics-provider-fixture-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -126,6 +126,22 @@ jobs:
           if names!=expected or not re.search(r'(?m)^ok listed=6 picked=6 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
               raise SystemExit(f'adguard fixture discovery mismatch: {names!r}')
           PY_DISCOVERY
+          elif [ "$LANE" = metrics-provider-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/metrics-provider-fixture"
+            test -f package.blood && test -f main.blood && test -f provider_conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=4
+            cmp public-tool-contract.json "$GITHUB_WORKSPACE/research/metrics-fixture/public-tool-contract.json"
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/metrics-provider-test-discovery.txt"
+            python3 - "$evidence/metrics-provider-test-discovery.txt" <<'PY_PROVIDER_DISCOVERY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^metrics_provider\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['provider duplicate length denied','provider redirect denied','provider valid exact envelope','typed argument range']
+          if names!=expected or not re.search(r'(?m)^ok listed=4 picked=4 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'metrics provider fixture discovery mismatch: {names!r}')
+          PY_PROVIDER_DISCOVERY
           else
             cd "$GITHUB_WORKSPACE"
             test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
@@ -196,6 +212,33 @@ jobs:
           if result != {'total':236,'pass':236,'failures':[]}:
               raise SystemExit(f'adguard conformance gate mismatch: {result!r}')
           PY_RESULTS
+          elif [ "$LANE" = metrics-provider-fixture-native ]; then
+            exe="$tmp/metrics-provider-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock provider_conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/metrics-provider-sha256.txt"
+            # Disposable public-runner network namespace, loopback only, no default route.
+            # Drop setup privileges before executing the fixture/harness. Never fall back to host networking.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              ip link set lo up
+              test "$(ip -o link show | wc -l)" -eq 1
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback only; IPv4/IPv6 default routes absent"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 30s python3 -I "$2" "$3"
+            ' _ "$runner_user" "$PWD/provider_conformance.py" "$exe" | tee "$evidence/metrics-provider-conformance.txt"
+            python3 - "$evidence/metrics-provider-conformance.txt" <<'PY_PROVIDER_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=2 or lines[0]!='Disposable test namespace: loopback only; IPv4/IPv6 default routes absent':
+              raise SystemExit('metrics provider isolation evidence missing')
+          result=json.loads(lines[1])
+          if result != {'total':148,'pass':148,'provider_get_requests':112,'expected_provider_get_requests':112,'failures':[]}:
+              raise SystemExit(f'metrics provider conformance gate mismatch: {result!r}')
+          PY_PROVIDER_RESULTS
           fi
       - name: Preserve research evidence
         if: always()
