@@ -1,0 +1,1 @@
+Package { name: "unifi_device_fixture", src: ".", entry: "unifi_device_fixture.main", caps: [.Stdio], test_caps: [] }

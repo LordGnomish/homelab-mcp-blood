@@ -1,0 +1,61 @@
+{
+  "source_commit": "975519c139b3dd1c315767230f5d208bd7bd2100",
+  "source_refs": [
+    {
+      "path": "crates/mcp-core/src/project.rs",
+      "git_blob": "d40c392001f8b557cbb695959a4d6e07679cd121"
+    },
+    {
+      "path": "crates/mcp-core/src/project/result.rs",
+      "git_blob": "26f28906de4817f38926593da5aa9d605cf40bb6"
+    },
+    {
+      "path": "crates/mcp-core/src/validate.rs",
+      "git_blob": "727c0eaa9be8f3fa696abea45389b163077562d8"
+    },
+    {
+      "path": "crates/unifi-mcp/src/client.rs",
+      "git_blob": "2dbb900d31fabba6f33eeddb29007082db086d1b"
+    },
+    {
+      "path": "crates/unifi-mcp/src/main.rs",
+      "git_blob": "e311966ff5b3e084bc0a886b98993260d3ee56e8"
+    },
+    {
+      "path": "crates/unifi-mcp/src/tools/read.rs",
+      "git_blob": "3502619a859931b0fd1c7cf722c92f47aeca00e5"
+    }
+  ],
+  "service": "unifi-mcp",
+  "name": "get_device_details",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "device_id": {
+        "type": "string"
+      },
+      "console_id": {
+        "type": "string"
+      },
+      "site_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "device_id"
+    ],
+    "additionalProperties": false
+  },
+  "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+  },
+  "source_tests": [
+    "read_tools_execute_and_validate_pagination_and_ids",
+    "all_tools_reject_unknown_field_with_zero_upstream_calls",
+    "read_tools_show_every_published_field_and_no_secret"
+  ],
+  "fixture_boundary": "fabricated GET receipts, full bounded source DEVICE_FIELDS nested projection and fixture-only omission paths; no live UniFi, provider credentials or network"
+}
