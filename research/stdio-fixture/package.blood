@@ -1,0 +1,1 @@
+Package { name: "mcp_wire", src: ".", entry: "mcp_wire.main", caps: [.Stdio], test_caps: [] }

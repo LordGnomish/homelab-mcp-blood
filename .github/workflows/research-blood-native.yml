@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [compiler-smoke, application-native]
+        lane: [compiler-smoke, application-native, stdio-fixture-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -58,6 +58,11 @@ jobs:
             "$blood" new smoke
             cd smoke
             expected=1
+          elif [ "$LANE" = stdio-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/stdio-fixture"
+            test -f package.blood && test -f main.blood && test -f stdio_conformance.py && test -f interactive_edges.py
+            "$blood" pkg lock
+            expected=4
           else
             cd "$GITHUB_WORKSPACE"
             test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
@@ -76,6 +81,17 @@ jobs:
               raise SystemExit(f'native run count mismatch: {rows}, expected={expected}; listed=0 in execution mode')
           print(f'Expected/picked/executed/passed: {expected}; failed/skipped/refused: 0')
           PY
+          if [ "$LANE" = stdio-fixture-native ]; then
+            exe="$tmp/stdio-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            sha256sum main.blood package.blood stdio_conformance.py interactive_edges.py "$exe" | tee "$evidence/fixture-sha256.txt"
+            timeout 30s python3 -I stdio_conformance.py "$exe" | tee "$evidence/stdio-conformance.txt"
+            grep -Fxq "18 wire responses; 2 silent notifications" "$evidence/stdio-conformance.txt"
+            timeout 30s python3 -I interactive_edges.py "$exe" | tee "$evidence/stdio-interactive.txt"
+            grep -Fxq "277 additional wire assertions passed (includes 256 bounded ID responses)" "$evidence/stdio-interactive.txt"
+          fi
       - name: Preserve research evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
