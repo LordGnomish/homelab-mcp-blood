@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native]
+        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native, adguard-fixture-native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -111,6 +111,21 @@ jobs:
           if len(expected)!=89 or len(set(expected))!=89 or names!=expected or not re.search(r'(?m)^ok listed=89 picked=89 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
               raise SystemExit(f'HTTP admission fixture discovery mismatch: {names!r}')
           PY
+          elif [ "$LANE" = adguard-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/adguard-fixture"
+            test -f package.blood && test -f main.blood && test -f conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=6
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/adguard-test-discovery.txt"
+            python3 - "$evidence/adguard-test-discovery.txt" <<'PY_DISCOVERY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^adguard_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['all unknown fails','empty list','no arbitrary write','rewrite list projection','single object source projection','unsupported nested field']
+          if names!=expected or not re.search(r'(?m)^ok listed=6 picked=6 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'adguard fixture discovery mismatch: {names!r}')
+          PY_DISCOVERY
           else
             cd "$GITHUB_WORKSPACE"
             test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
@@ -167,6 +182,20 @@ jobs:
           if result != {'total':342,'pass':342,'failures':[]}:
               raise SystemExit(f'proxmox conformance gate mismatch: {result!r}')
           PY
+          elif [ "$LANE" = adguard-fixture-native ]; then
+            exe="$tmp/adguard-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/adguard-fixture-sha256.txt"
+            timeout 30s python3 -I conformance.py "$exe" | tee "$evidence/adguard-conformance.json"
+            python3 - "$evidence/adguard-conformance.json" <<'PY_RESULTS'
+          import json,pathlib,sys
+          result=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if result != {'total':236,'pass':236,'failures':[]}:
+              raise SystemExit(f'adguard conformance gate mismatch: {result!r}')
+          PY_RESULTS
           fi
       - name: Preserve research evidence
         if: always()
