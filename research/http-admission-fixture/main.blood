@@ -1,0 +1,833 @@
+namespace mcp_http_fixture
+
+// Research-only transport decision surface. The caller must derive facts from
+// HTTP/JSON parsing, verified authentication, server registry, and session store.
+// No network, credential bytes, cryptography, real tool dispatch or session store.
+@derive(Copy)
+pub struct RequestFacts {
+    pub route: u8,           // 1 /mcp, 2 /healthz, other unknown
+    pub verb: u8,            // 1 GET, 2 POST, other unsupported
+    pub timed_out: bool,
+    pub rate_limited: bool,
+    pub body_bytes: u32,
+    pub extraction_status: u16, // actual trusted HTTP extractor status
+    pub headers_unambiguous: bool,
+    pub host_decoded: bool,
+    pub origin_decoded: bool,
+    pub credential_present: bool, // syntactically nonempty, never token bytes
+    pub bearer_verified: bool,    // external verifier result, not client JSON
+    pub jsonrpc_two: bool,
+    pub method: u8,          // 1 init,2 initialized,3 cancelled,4 ping,5 list,6 call
+    pub id_kind: u8,         // 0 absent, 1 valid request ID, 2 explicit null, 3 invalid
+    pub phase: u8,           // trusted lifecycle:0 new,1 init reply,2 ready
+    pub session_bound: bool, // authenticated session binding, external store required
+    pub replay: bool,   // trusted replay observation
+    pub version_header: u8, // 0 absent (legacy),1 2025-03-26, others mismatched
+    pub requested_version: u8, // init: nonzero means string version parsed, old/new/other
+    pub initialize_params_valid: bool,
+    pub initialized_params_valid: bool,
+    pub cancellation_params_valid: bool,
+    pub call_params_valid: bool, // object/name/arguments shape; omitted arguments allowed as {}
+    pub tool_class: u8,      // server-owned synthetic registry:1 status,2 health,3 hidden write,4 unknown
+    pub tool_schema_valid: bool,
+}
+@derive(Copy)
+pub struct Decision {
+    pub http: u16,
+    pub rpc: i32,                // zero = no RPC error; result discriminant distinguishes success/body-less
+    pub body: u8,                // 0 none,1 text,2 RPC error,3 init,4 list,5 pong,6 status,7 health,8 healthz
+    pub next_phase: u8,          // proposed transition only after successful response acceptance
+    pub www_bearer: bool,
+    pub retry_after: bool,
+    pub protocol: u8,            // 1 selects legacy 2025-03-26, 0 no version result
+    pub synthetic_read: u8,      // 0 none,1 status literal,2 health literal; NEVER actual dispatch
+}
+priv fn outcome(http: u16, rpc: i32, body: u8, phase: u8) -> Decision {
+    Decision { http, rpc, body, next_phase: phase, www_bearer: false, retry_after: false, protocol: 0, synthetic_read: 0 }
+}
+priv fn rpc_error(code: i32, phase: u8) -> Decision { outcome(200,code,2,phase) }
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+priv fn ascii_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+priv fn ascii_prefix(a: [u8], b: [u8]) -> bool {
+    a.len() >= b.len() && ascii_eq(a[..b.len()],b)
+}
+// Mirrors the default Rust allowlist only, not a customer's configured hosts.
+priv fn wildcard_port(authority: [u8], host: [u8]) -> bool {
+    if ascii_eq(authority,host) { return true }
+    if authority.len() <= host.len()+1 || !ascii_prefix(authority,host) || authority[host.len()] != ':' { return false }
+    for c in authority[host.len()+1..] {
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+priv fn default_authority_allowed(authority: [u8]) -> bool {
+    wildcard_port(authority,b"localhost") || wildcard_port(authority,b"127.0.0.1") || wildcard_port(authority,b"[::1]")
+}
+pub fn default_host_allowed(raw: str) -> bool {
+    let normalized = raw.trim()
+    let authority: [u8] = normalized
+    default_authority_allowed(authority)
+}
+pub fn default_origin_allowed(raw: str) -> bool {
+    let normalized = raw.trim()
+    let bytes: [u8] = normalized
+    if !ascii_prefix(bytes,b"http://") { return false }
+    let authority = bytes[7..]
+    default_authority_allowed(authority)
+}
+// This is an authorization gate, not a credential verifier. Nonempty credential
+// presence and verifier success MUST be supplied by the actual trusted adapter.
+priv fn bearer_admitted(scheme: str, present: bool, verified: bool) -> bool {
+    ascii_eq(scheme,b"bearer") && present && verified
+}
+priv fn host_gate(f: RequestFacts, host: str) -> bool {
+    f.headers_unambiguous && f.host_decoded && default_host_allowed(host)
+}
+priv fn origin_gate(f: RequestFacts, origin: Option<str>) -> bool {
+    if !f.origin_decoded { return false }
+    match origin { .None => true, .Some(v) => default_origin_allowed(v) }
+}
+pub fn decide(f: RequestFacts, host: str, origin: Option<str>, bearer_scheme: str) -> Decision {
+    // Outer router timeout / rate middleware observed in Rust, but real Time/RateLimiter external.
+    if f.timed_out { return outcome(408,0,1,f.phase) }
+    if f.rate_limited {
+        let d = outcome(429,0,1,f.phase)
+        d.retry_after = true
+        return d
+    }
+    if f.route != 1 && f.route != 2 { return outcome(404,0,1,f.phase) }
+    if f.route == 2 {
+        if f.verb != 1 { return outcome(405,0,1,f.phase) }
+        if !host_gate(f,host) { return outcome(403,0,1,f.phase) }
+        // Fixed synthetic liveness only; no upstream probe, data or device.
+        return outcome(200,0,8,f.phase)
+    }
+    if f.verb != 2 { return outcome(405,0,1,f.phase) }
+    // Existing Rust outer body max is 256 KiB; the native admission cap is 64 KiB.
+    if f.body_bytes > 262144 { return outcome(413,0,1,f.phase) }
+    if f.extraction_status == 400 || f.extraction_status == 415 || f.extraction_status == 422 || f.extraction_status == 413 {
+        return outcome(f.extraction_status,0,1,f.phase)
+    }
+    if f.extraction_status != 0 { return outcome(400,0,1,f.phase) }
+    if f.body_bytes == 0 { return outcome(400,0,1,f.phase) }
+    if !host_gate(f,host) || !origin_gate(f,origin) { return outcome(403,0,1,f.phase) }
+    if !bearer_admitted(bearer_scheme,f.credential_present,f.bearer_verified) {
+        let d = outcome(401,-32000,2,f.phase)
+        d.www_bearer = true
+        return d
+    }
+    // Stricter native candidate gates, not a claim that legacy Rust already enforces them.
+    if f.body_bytes > 65536 { return outcome(413,0,1,f.phase) }
+    if !f.jsonrpc_two { return rpc_error(-32600,f.phase) }
+    if f.phase > 2 || (f.phase > 0 && !f.session_bound) { return rpc_error(-32000,f.phase) }
+    if f.method != 1 && f.version_header > 1 { return outcome(400,0,1,f.phase) }
+    if f.method == 2 {
+        if f.id_kind != 0 || !f.initialized_params_valid || f.phase != 1 { return outcome(400,0,1,f.phase) }
+        return outcome(202,0,0,2)
+    }
+    if f.method == 3 {
+        if f.id_kind == 0 && f.cancellation_params_valid && f.phase == 2 { return outcome(202,0,0,f.phase) }
+        // Rust specifically treats explicit null cancellation ID as malformed.
+        return rpc_error(-32601,f.phase)
+    }
+    // Never dispatch any other notification. This HTTP candidate rejects unsupported ones.
+    if f.id_kind == 0 { return outcome(400,0,1,f.phase) }
+    if f.id_kind != 1 || f.replay { return rpc_error(-32600,f.phase) }
+    if f.method == 1 {
+        if f.phase != 0 { return rpc_error(-32600,f.phase) }
+        if !f.initialize_params_valid || f.requested_version == 0 { return rpc_error(-32602,f.phase) }
+        let d = outcome(200,0,3,1)
+        // The supported legacy version is returned even if the client requested newer/other.
+        d.protocol = 1
+        return d
+    }
+    if f.method == 4 { return outcome(200,0,5,f.phase) }
+    if f.phase != 2 { return rpc_error(-32000,f.phase) }
+    if f.method == 5 { return outcome(200,0,4,f.phase) }
+    if f.method == 6 {
+        if !f.call_params_valid { return rpc_error(-32602,f.phase) }
+        if f.tool_class == 3 { return rpc_error(-32003,f.phase) }
+        if f.tool_class != 1 && f.tool_class != 2 { return rpc_error(-32601,f.phase) }
+        if !f.tool_schema_valid { return rpc_error(-32602,f.phase) }
+        let d = outcome(200,0,if f.tool_class == 1 { 6 } else { 7 },f.phase)
+        d.synthetic_read = f.tool_class
+        return d
+    }
+    rpc_error(-32601,f.phase)
+}
+priv fn safe(f: RequestFacts) -> Decision { decide(f,"localhost:8080",.None,"Bearer") }
+priv fn assert_dec(d: Decision,http: u16,rpc: i32,body: u8,phase: u8,read: u8) {
+    assert d.http == http && d.rpc == rpc && d.body == body && d.next_phase == phase && d.synthetic_read == read
+}
+
+priv fn fixture() -> RequestFacts {
+    // All values here are explicitly synthetic test facts. Never use as actual admission provenance.
+    RequestFacts { route: 1, verb: 2, timed_out: false, rate_limited: false, body_bytes: 128,
+        extraction_status: 0, headers_unambiguous: true, host_decoded: true, origin_decoded: true,
+        credential_present: true, bearer_verified: true, jsonrpc_two: true, method: 5, id_kind: 1,
+        phase: 2, session_bound: true, replay: false, version_header: 0, requested_version: 1,
+        initialize_params_valid: true, initialized_params_valid: true, cancellation_params_valid: true,
+        call_params_valid: true, tool_class: 1, tool_schema_valid: true }
+}
+
+test "list_ready" {
+    let f = fixture()
+
+    let d = safe(f)
+    assert_dec(d,200,0,4,2,0)
+ }
+
+test "status_read" {
+    let f = fixture()
+    f.method = 6
+    let d = safe(f)
+    assert_dec(d,200,0,6,2,1)
+ }
+
+test "health_read" {
+    let f = fixture()
+    f.method = 6
+    f.tool_class = 2
+    let d = safe(f)
+    assert_dec(d,200,0,7,2,2)
+ }
+
+test "hidden_write" {
+    let f = fixture()
+    f.method = 6
+    f.tool_class = 3
+    let d = safe(f)
+    assert_dec(d,200,-32003,2,2,0)
+ }
+
+test "unknown_tool" {
+    let f = fixture()
+    f.method = 6
+    f.tool_class = 4
+    let d = safe(f)
+    assert_dec(d,200,-32601,2,2,0)
+ }
+
+test "unknown_zero_tool" {
+    let f = fixture()
+    f.method = 6
+    f.tool_class = 0
+    let d = safe(f)
+    assert_dec(d,200,-32601,2,2,0)
+ }
+
+test "hidden_write_schema_invalid" {
+    let f = fixture()
+    f.method = 6
+    f.tool_class = 3
+    f.tool_schema_valid = false
+    let d = safe(f)
+    assert_dec(d,200,-32003,2,2,0)
+ }
+
+test "unknown_schema_invalid" {
+    let f = fixture()
+    f.method = 6
+    f.tool_class = 4
+    f.tool_schema_valid = false
+    let d = safe(f)
+    assert_dec(d,200,-32601,2,2,0)
+ }
+
+test "bad_call_shape_precedes_lookup" {
+    let f = fixture()
+    f.method = 6
+    f.tool_class = 3
+    f.call_params_valid = false
+    let d = safe(f)
+    assert_dec(d,200,-32602,2,2,0)
+ }
+
+test "bad_read_schema" {
+    let f = fixture()
+    f.method = 6
+    f.tool_schema_valid = false
+    let d = safe(f)
+    assert_dec(d,200,-32602,2,2,0)
+ }
+
+test "unknown_method" {
+    let f = fixture()
+    f.method = 9
+    let d = safe(f)
+    assert_dec(d,200,-32601,2,2,0)
+ }
+
+test "timeout_outer" {
+    let f = fixture()
+    f.timed_out = true
+    f.rate_limited = true
+    let d = safe(f)
+    assert_dec(d,408,0,1,2,0)
+ }
+
+test "rate_limit_outer" {
+    let f = fixture()
+    f.rate_limited = true
+    let d = safe(f)
+    assert_dec(d,429,0,1,2,0)
+    assert d.retry_after
+ }
+
+test "unknown_route" {
+    let f = fixture()
+    f.route = 0
+    let d = safe(f)
+    assert_dec(d,404,0,1,2,0)
+ }
+
+test "get_mcp" {
+    let f = fixture()
+    f.verb = 1
+    let d = safe(f)
+    assert_dec(d,405,0,1,2,0)
+ }
+
+test "delete_mcp" {
+    let f = fixture()
+    f.verb = 3
+    let d = safe(f)
+    assert_dec(d,405,0,1,2,0)
+ }
+
+test "healthz_no_bearer" {
+    let f = fixture()
+    f.route = 2
+    f.verb = 1
+    f.bearer_verified = false
+    f.credential_present = false
+    let d = safe(f)
+    assert_dec(d,200,0,8,2,0)
+ }
+
+test "healthz_post" {
+    let f = fixture()
+    f.route = 2
+    f.verb = 2
+    let d = safe(f)
+    assert_dec(d,405,0,1,2,0)
+ }
+
+test "body_limit_rust" {
+    let f = fixture()
+    f.body_bytes = 262145
+    let d = safe(f)
+    assert_dec(d,413,0,1,2,0)
+ }
+
+test "body_limit_native" {
+    let f = fixture()
+    f.body_bytes = 65537
+    let d = safe(f)
+    assert_dec(d,413,0,1,2,0)
+ }
+
+test "body_limit_native_exact" {
+    let f = fixture()
+    f.body_bytes = 65536
+    f.method = 6
+    let d = safe(f)
+    assert_dec(d,200,0,6,2,1)
+ }
+
+test "empty_body" {
+    let f = fixture()
+    f.body_bytes = 0
+    let d = safe(f)
+    assert_dec(d,400,0,1,2,0)
+ }
+
+test "extract_bad_json" {
+    let f = fixture()
+    f.extraction_status = 400
+    let d = safe(f)
+    assert_dec(d,400,0,1,2,0)
+ }
+
+test "extract_wrong_content_type" {
+    let f = fixture()
+    f.extraction_status = 415
+    let d = safe(f)
+    assert_dec(d,415,0,1,2,0)
+ }
+
+test "extract_shape" {
+    let f = fixture()
+    f.extraction_status = 422
+    let d = safe(f)
+    assert_dec(d,422,0,1,2,0)
+ }
+
+test "extract_body_too_large" {
+    let f = fixture()
+    f.extraction_status = 413
+    let d = safe(f)
+    assert_dec(d,413,0,1,2,0)
+ }
+
+test "extract_unknown_failure" {
+    let f = fixture()
+    f.extraction_status = 500
+    let d = safe(f)
+    assert_dec(d,400,0,1,2,0)
+ }
+
+test "headers_ambiguous" {
+    let f = fixture()
+    f.headers_unambiguous = false
+    let d = safe(f)
+    assert_dec(d,403,0,1,2,0)
+ }
+
+test "host_invalid_utf8" {
+    let f = fixture()
+    f.host_decoded = false
+    let d = safe(f)
+    assert_dec(d,403,0,1,2,0)
+ }
+
+test "origin_invalid_utf8" {
+    let f = fixture()
+    f.origin_decoded = false
+    let d = safe(f)
+    assert_dec(d,403,0,1,2,0)
+ }
+
+test "bearer_missing" {
+    let f = fixture()
+    f.credential_present = false
+    let d = safe(f)
+    assert_dec(d,401,-32000,2,2,0)
+    assert d.www_bearer
+ }
+
+test "bearer_unverified" {
+    let f = fixture()
+    f.bearer_verified = false
+    let d = safe(f)
+    assert_dec(d,401,-32000,2,2,0)
+    assert d.www_bearer
+ }
+
+test "jsonrpc_version_invalid" {
+    let f = fixture()
+    f.jsonrpc_two = false
+    let d = safe(f)
+    assert_dec(d,200,-32600,2,2,0)
+ }
+
+test "session_unbound" {
+    let f = fixture()
+    f.session_bound = false
+    f.method = 6
+    let d = safe(f)
+    assert_dec(d,200,-32000,2,2,0)
+ }
+
+test "session_phase_invalid" {
+    let f = fixture()
+    f.phase = 3
+    f.method = 6
+    let d = safe(f)
+    assert_dec(d,200,-32000,2,3,0)
+ }
+
+test "version_header_mismatch" {
+    let f = fixture()
+    f.version_header = 2
+    let d = safe(f)
+    assert_dec(d,400,0,1,2,0)
+ }
+
+test "version_header_legacy" {
+    let f = fixture()
+    f.version_header = 1
+    let d = safe(f)
+    assert_dec(d,200,0,4,2,0)
+ }
+
+test "init_old" {
+    let f = fixture()
+    f.method = 1
+    f.phase = 0
+    f.session_bound = false
+    let d = safe(f)
+    assert_dec(d,200,0,3,1,0)
+    assert d.protocol == 1
+ }
+
+test "init_newer_selects_old" {
+    let f = fixture()
+    f.method = 1
+    f.phase = 0
+    f.session_bound = false
+    f.requested_version = 2
+    f.version_header = 2
+    let d = safe(f)
+    assert_dec(d,200,0,3,1,0)
+    assert d.protocol == 1
+ }
+
+test "init_unknown_selects_old" {
+    let f = fixture()
+    f.method = 1
+    f.phase = 0
+    f.session_bound = false
+    f.requested_version = 3
+    let d = safe(f)
+    assert_dec(d,200,0,3,1,0)
+    assert d.protocol == 1
+ }
+
+test "init_missing_version" {
+    let f = fixture()
+    f.method = 1
+    f.phase = 0
+    f.session_bound = false
+    f.requested_version = 0
+    let d = safe(f)
+    assert_dec(d,200,-32602,2,0,0)
+ }
+
+test "init_bad_params" {
+    let f = fixture()
+    f.method = 1
+    f.phase = 0
+    f.session_bound = false
+    f.initialize_params_valid = false
+    let d = safe(f)
+    assert_dec(d,200,-32602,2,0,0)
+ }
+
+test "init_repeat" {
+    let f = fixture()
+    f.method = 1
+    let d = safe(f)
+    assert_dec(d,200,-32600,2,2,0)
+ }
+
+test "initialized_accepted" {
+    let f = fixture()
+    f.method = 2
+    f.phase = 1
+    f.id_kind = 0
+    let d = safe(f)
+    assert_dec(d,202,0,0,2,0)
+ }
+
+test "initialized_bad_params" {
+    let f = fixture()
+    f.method = 2
+    f.phase = 1
+    f.id_kind = 0
+    f.initialized_params_valid = false
+    let d = safe(f)
+    assert_dec(d,400,0,1,1,0)
+ }
+
+test "initialized_with_id" {
+    let f = fixture()
+    f.method = 2
+    f.phase = 1
+    f.id_kind = 1
+    let d = safe(f)
+    assert_dec(d,400,0,1,1,0)
+ }
+
+test "initialized_preinit" {
+    let f = fixture()
+    f.method = 2
+    f.phase = 0
+    f.id_kind = 0
+    f.session_bound = false
+    let d = safe(f)
+    assert_dec(d,400,0,1,0,0)
+ }
+
+test "initialized_unbound" {
+    let f = fixture()
+    f.method = 2
+    f.phase = 1
+    f.id_kind = 0
+    f.session_bound = false
+    let d = safe(f)
+    assert_dec(d,200,-32000,2,1,0)
+ }
+
+test "cancel_notification" {
+    let f = fixture()
+    f.method = 3
+    f.id_kind = 0
+    let d = safe(f)
+    assert_dec(d,202,0,0,2,0)
+ }
+
+test "cancel_explicit_null" {
+    let f = fixture()
+    f.method = 3
+    f.id_kind = 2
+    let d = safe(f)
+    assert_dec(d,200,-32601,2,2,0)
+ }
+
+test "cancel_with_id" {
+    let f = fixture()
+    f.method = 3
+    f.id_kind = 1
+    let d = safe(f)
+    assert_dec(d,200,-32601,2,2,0)
+ }
+
+test "cancel_bad_params" {
+    let f = fixture()
+    f.method = 3
+    f.id_kind = 0
+    f.cancellation_params_valid = false
+    let d = safe(f)
+    assert_dec(d,200,-32601,2,2,0)
+ }
+
+test "unknown_notification" {
+    let f = fixture()
+    f.method = 9
+    f.id_kind = 0
+    let d = safe(f)
+    assert_dec(d,400,0,1,2,0)
+ }
+
+test "call_notification_denied" {
+    let f = fixture()
+    f.method = 6
+    f.id_kind = 0
+    let d = safe(f)
+    assert_dec(d,400,0,1,2,0)
+ }
+
+test "null_id_call" {
+    let f = fixture()
+    f.method = 6
+    f.id_kind = 2
+    let d = safe(f)
+    assert_dec(d,200,-32600,2,2,0)
+ }
+
+test "invalid_id_call" {
+    let f = fixture()
+    f.method = 6
+    f.id_kind = 3
+    let d = safe(f)
+    assert_dec(d,200,-32600,2,2,0)
+ }
+
+test "replay_call" {
+    let f = fixture()
+    f.method = 6
+    f.replay = true
+    let d = safe(f)
+    assert_dec(d,200,-32600,2,2,0)
+ }
+
+test "preinit_ping" {
+    let f = fixture()
+    f.method = 4
+    f.phase = 0
+    f.session_bound = false
+    let d = safe(f)
+    assert_dec(d,200,0,5,0,0)
+ }
+
+test "preinit_tools_list" {
+    let f = fixture()
+    f.method = 5
+    f.phase = 0
+    f.session_bound = false
+    let d = safe(f)
+    assert_dec(d,200,-32000,2,0,0)
+ }
+
+test "preinit_tool_call" {
+    let f = fixture()
+    f.method = 6
+    f.phase = 1
+    let d = safe(f)
+    assert_dec(d,200,-32000,2,1,0)
+ }
+
+test "host_localhost" {
+    let d = decide(fixture(),"localhost",.None,"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "host_case_port" {
+    let d = decide(fixture()," LOCALHOST:12345 ",.None,"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "host_ipv4" {
+    let d = decide(fixture(),"127.0.0.1:8080",.None,"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "host_ipv6" {
+    let d = decide(fixture(),"[::1]:4040",.None,"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "host_numeric_port_legacy" {
+    let d = decide(fixture(),"localhost:999999",.None,"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "host_suffix_attack" {
+    let d = decide(fixture(),"localhost.evil.invalid",.None,"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "host_bad_port" {
+    let d = decide(fixture(),"localhost:notaport",.None,"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "host_empty_port" {
+    let d = decide(fixture(),"localhost:",.None,"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "host_userinfo" {
+    let d = decide(fixture(),"localhost@evil.invalid",.None,"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "host_path" {
+    let d = decide(fixture(),"localhost/path",.None,"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "host_missing" {
+    let d = decide(fixture(),"",.None,"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_loopback" {
+    let d = decide(fixture(),"localhost",.Some("http://localhost:3000"),"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "origin_missing" {
+    let d = decide(fixture(),"localhost",.None,"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "origin_case" {
+    let d = decide(fixture(),"localhost",.Some(" HTTP://LOCALHOST:3000 "),"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "origin_ipv6" {
+    let d = decide(fixture(),"localhost",.Some("http://[::1]:3000"),"Bearer")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "origin_null" {
+    let d = decide(fixture(),"localhost",.Some("null"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_empty" {
+    let d = decide(fixture(),"localhost",.Some(""),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_foreign" {
+    let d = decide(fixture(),"localhost",.Some("http://example.invalid"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_https_not_default" {
+    let d = decide(fixture(),"localhost",.Some("https://localhost:3000"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_userinfo" {
+    let d = decide(fixture(),"localhost",.Some("http://localhost@evil.invalid"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_path" {
+    let d = decide(fixture(),"localhost",.Some("http://localhost:3000/path"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_fragment" {
+    let d = decide(fixture(),"localhost",.Some("http://localhost#x"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_query" {
+    let d = decide(fixture(),"localhost",.Some("http://localhost?q=x"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "origin_internal_space" {
+    let d = decide(fixture(),"localhost",.Some("http://localhost :3"),"Bearer")
+    assert_dec(d,403,0,1,2,0)
+}
+
+test "bearer_case" {
+    let d = decide(fixture(),"localhost",.None,"bEaReR")
+    assert_dec(d,200,0,4,2,0)
+}
+
+test "bearer_wrong_scheme" {
+    let d = decide(fixture(),"localhost",.None,"Basic")
+    assert_dec(d,401,-32000,2,2,0)
+    assert d.www_bearer
+}
+
+test "bearer_empty_scheme" {
+    let d = decide(fixture(),"localhost",.None,"")
+    assert_dec(d,401,-32000,2,2,0)
+    assert d.www_bearer
+}
+
+test "bearer_extra_scheme_space" {
+    let d = decide(fixture(),"localhost",.None,"Bearer ")
+    assert_dec(d,401,-32000,2,2,0)
+    assert d.www_bearer
+}
+
+test "finite trust gate matrix" {
+    for mask in 0..1024 {
+        let f = fixture()
+        f.method = 6
+        f.headers_unambiguous = (mask & 1) != 0
+        f.host_decoded = (mask & 2) != 0
+        f.origin_decoded = (mask & 4) != 0
+        f.credential_present = (mask & 8) != 0
+        f.bearer_verified = (mask & 16) != 0
+        f.jsonrpc_two = (mask & 32) != 0
+        f.session_bound = (mask & 64) != 0
+        f.replay = (mask & 128) == 0
+        f.call_params_valid = (mask & 256) != 0
+        f.tool_schema_valid = (mask & 512) != 0
+        for tool in 1..5 {
+            f.tool_class = tool.to_u8()
+            let d = safe(f)
+            let expected: u8 = if mask == 1023 && tool <= 2 { tool.to_u8() } else { 0 }
+            assert d.synthetic_read == expected
+        }
+    }
+}

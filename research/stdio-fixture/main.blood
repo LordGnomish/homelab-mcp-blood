@@ -1,0 +1,233 @@
+namespace mcp_wire;
+
+priv const MAX_LINE: u64 = 65536
+priv const MAX_IDS: u64 = 256
+priv const MAX_FIELDS: u64 = 32
+priv const VERSION: str = "2025-11-25"
+priv const LIST: str = r#"{"tools":[{"name":"fixture.status","description":"Synthetic status only","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},{"name":"fixture.health","description":"Synthetic health only","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}]}"#
+priv const INIT: str = r#"{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"blood-mcp-fixture","version":"0.1.0"}}"#
+priv const STATUS: str = r#"{"content":[{"type":"text","text":"synthetic-status"}],"isError":false}"#
+priv const HEALTH: str = r#"{"content":[{"type":"text","text":"synthetic-health"}],"isError":false}"#
+
+priv struct Session {
+    phase: u8,
+    seen: Vec<str>,
+    exhausted: bool,
+}
+priv fn Session.new() -> Session {
+    Session { phase: 0, seen: [], exhausted: false }
+}
+priv fn no_duplicates(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != values.len() || keys.len() > MAX_FIELDS { return false }
+            for i in 0..keys.len() {
+                for j in 0..i {
+                    if keys.get(i) == keys.get(j) { return false }
+                }
+                if !no_duplicates(values.get(i)) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if items.len() > MAX_FIELDS { return false }
+            for i in 0..items.len() {
+                if !no_duplicates(items.get(i)) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+priv fn allowed(v: std.json.Value, names: [str]) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let found: bool = false
+                for j in 0..names.len() {
+                    if keys.get(i) == names[j] { found = true }
+                }
+                if !found { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+priv fn text_field(v: std.json.Value, key: str) -> str {
+    field(v,key).as_str() ?? ""
+}
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+priv fn empty_params(v: std.json.Value, present: bool) -> bool {
+    !present || (v.is_object() && v.len() == 0)
+}
+priv fn valid_id(v: std.json.Value) -> bool {
+    if v.is_str() {
+        let s = v.as_str() ?? ""
+        if s.len() == 0 || s.len() > 64 { return false }
+        let bytes: [u8] = s
+        for c in bytes {
+            if c < 32 || c > 126 { return false }
+        }
+        return true
+    }
+    v.as_i64() is .Some(_)
+}
+priv fn id_wire(v: std.json.Value) -> str {
+    if v.as_i64() is .Some(n) {
+        return std.json.encode(n)
+    }
+    v.encode()
+}
+priv fn response(id: str, member: str, value: str) -> str {
+    let s: str = r#"{"jsonrpc":"2.0","id":"#
+    s.push(id)
+    s.push(",")
+    s.push(std.json.encode(member))
+    s.push(":")
+    s.push(value)
+    s.push("}")
+    s
+}
+priv fn err(id: str, code: i64, msg: str) -> str {
+    let value: str = r#"{"code":"#
+    value.push(std.json.encode(code))
+    value.push(r#","message":"#)
+    value.push(std.json.encode(msg))
+    value.push("}")
+    response(id,"error",value)
+}
+priv fn invalid() -> str { err("null",-32600,"Invalid request") }
+priv fn parse_err() -> str { err("null",-32700,"Parse error") }
+priv fn bad_params(id: str) -> str { err(id,-32602,"Invalid params") }
+
+priv fn handle(mut s: Session, bytes: [u8]) -> str {
+    if bytes.len() > MAX_LINE { return invalid() }
+    // Explicit RFC 8259 byte parser + independent recursive duplicate-key rejection.
+    let parsed: Option<std.json.Value> = try {
+        std.bytes.validate_utf8(bytes)?
+        .Some(std.json.decode_value_bytes(bytes,16)?)
+    } catch { std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+    let .Some(v) = parsed else { return parse_err() }
+    if !v.is_object() || !no_duplicates(v) || !allowed(v,["jsonrpc","id","method","params"]) { return invalid() }
+    if text_field(v,"jsonrpc") != "2.0" || !field(v,"method").is_str() { return invalid() }
+    let method = text_field(v,"method")
+    let params = field(v,"params")
+    let present = has(v,"params")
+    if !has(v,"id") {
+        // Notifications do not cause any output; only initialized can change state.
+        if method == "notifications/initialized" && s.phase == 1 && empty_params(params,present) {
+            s.phase = 2
+        }
+        return ""
+    }
+    let value = field(v,"id")
+    if !valid_id(value) { return invalid() }
+    let id = id_wire(value)
+    for seen in s.seen {
+        if seen == id { return err(id,-32600,"Invalid request") }
+    }
+    if s.seen.len() >= MAX_IDS {
+        s.exhausted = true
+        return err(id,-32000,"Session limit reached")
+    }
+    s.seen.push(id.clone())
+    if method == "initialize" {
+        if s.phase != 0 { return err(id,-32600,"Invalid request") }
+        if !allowed(params,["protocolVersion","capabilities","clientInfo"]) ||
+            text_field(params,"protocolVersion") != VERSION ||
+            !field(params,"capabilities").is_object() { return bad_params(id) }
+        let info = field(params,"clientInfo")
+        if !allowed(info,["name","version"]) || !field(info,"name").is_str() ||
+            !field(info,"version").is_str() { return bad_params(id) }
+        s.phase = 1
+        return response(id,"result",INIT)
+    }
+    if method == "ping" {
+        if !empty_params(params,present) { return bad_params(id) }
+        return response(id,"result","{}")
+    }
+    if s.phase != 2 { return err(id,-32000,"Not initialized") }
+    if method == "tools/list" {
+        if !empty_params(params,present) { return bad_params(id) }
+        return response(id,"result",LIST)
+    }
+    if method == "tools/call" {
+        if !allowed(params,["name","arguments"]) || !has(params,"arguments") ||
+            !field(params,"arguments").is_object() || field(params,"arguments").len()!=0 { return bad_params(id) }
+        let name = text_field(params,"name")
+        if name == "fixture.status" { return response(id,"result",STATUS) }
+        if name == "fixture.health" { return response(id,"result",HEALTH) }
+        return bad_params(id)
+    }
+    err(id,-32601,"Method not found")
+}
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if line.len() > 0 {
+        std.sys.Stdio.write_out(line)?
+        std.sys.Stdio.write_out(b"\n")?
+    }
+}
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = Session.new()
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let line = std.bytes.Bytes.with_capacity(MAX_LINE)
+    let overflow: bool = false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            // stdio frames require a newline terminator. Never dispatch a partial EOF record.
+            if overflow || line.len() > 0 { emit(parse_err())? }
+            break
+        }
+        for i in 0..chunk.len() {
+            let b = chunk.view_of()[i]
+            if b == '\n' {
+                if overflow {
+                    emit(invalid())?
+                } else {
+                    emit(handle(mut s,line.view_of()))?
+                }
+                line.clear()
+                overflow = false
+                if s.exhausted { return }
+            } else if !overflow {
+                if line.len() == MAX_LINE {
+                    overflow = true
+                    line.clear()
+                } else {
+                    line.push_byte(b)
+                }
+            }
+        }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("fixture I/O failed"); 1 } }
+}
+
+test "duplicate top-level key" {
+    let s = Session.new()
+    let r = handle(mut s,b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"method\":\"tools/list\",\"id\":1}")
+    assert r == invalid()
+}
+test "malformed parse fails closed" {
+    let s = Session.new()
+    assert handle(mut s,b"{") == parse_err()
+}
+test "preinit read denied" {
+    let s = Session.new()
+    let r = handle(mut s,b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"fixture.status\",\"arguments\":{}}}")
+    assert r == err("1",-32000,"Not initialized")
+}
+test "duplicate id retained" {
+    let s = Session.new()
+    let req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    assert handle(mut s,req) == response("1","result","{}")
+    assert handle(mut s,req) == err("1",-32600,"Invalid request")
+}

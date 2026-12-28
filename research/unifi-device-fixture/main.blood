@@ -1,0 +1,447 @@
+namespace unifi_device_fixture;
+priv const MAX_LINE: u64 = 65536
+priv const BAD: str = r#"{"error":"validation"}"#
+priv const UP: str = r#"{"error":"upstream","status":502}"#
+priv const FENCE: str = r#"{"error":"fixture_scope"}"#
+priv const MALFORMED: str = r#"{"error":"malformed"}"#
+
+
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+priv fn member(names: [str], key: str) -> bool { for n in names { if n==key { return true } }; false }
+priv fn allowed(v: std.json.Value, names: [str]) -> bool {
+    match v { .Object { keys, .. } => { for i in 0..keys.len() { if !member(names,keys.get(i)) { return false } }; true }, _ => false }
+}
+priv fn no_duplicates(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len()!=values.len() || keys.len()>128 { return false }
+            for i in 0..keys.len() {
+                for j in 0..i { if keys.get(i)==keys.get(j) { return false } }
+                if !no_duplicates(values.get(i)) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if items.len()>512 { return false }
+            for i in 0..items.len() { if !no_duplicates(items.get(i)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+// Deliberate fixture fence: no URL-like strings or complex field values, no raw unknown values.
+priv fn safe_atom(v: std.json.Value) -> bool {
+    if v.is_object() || v is .List { .. } { return false }
+    if v.is_str() {
+        let s: str = v.as_str() ?? ""
+        let bytes: [u8]=s
+        if bytes.len()>1024 { return false }
+        if s.contains("[REDACTED]") { return false }
+        for b in bytes { if b<32 || b==127 || b==63 || b==35 || b==64 { return false } }
+    }
+    true
+}
+priv fn safe_name(s: str) -> bool {
+    let bytes: [u8]=s
+    if bytes.len()==0 || bytes.len()>100 { return false }
+    for b in bytes {
+        if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==95 || b==45 || b==46 || b==91 || b==93) { return false }
+    }
+    true
+}
+priv fn whitespace_width(b: [u8], i: u64) -> u64 {
+    if i>=b.len() { return 0 }
+    let a=b[i]
+    if a==32 || (a>=9 && a<=13) { return 1 }
+    if i+1<b.len() && a==194 && (b[i+1]==133 || b[i+1]==160) { return 2 }
+    if i+2>=b.len() { return 0 }
+    let x=b[i+1]
+    let y=b[i+2]
+    if a==225 && x==154 && y==128 { return 3 }
+    if a==226 && x==128 && ((y>=128 && y<=138) || y==168 || y==169 || y==175) { return 3 }
+    if a==226 && x==129 && y==159 { return 3 }
+    if a==227 && x==128 && y==128 { return 3 }
+    0
+}
+priv fn trim_rust(v: str) -> str {
+    let b: [u8] = v
+    let lo: u64=0
+    let hi=b.len()
+    loop {
+        let w=whitespace_width(b,lo)
+        if w==0 || lo+w>hi { break }
+        lo=lo+w
+    }
+    loop {
+        if hi<=lo { break }
+        let start=hi-1
+        while start>lo && b[start]>=128 && b[start]<=191 { start=start-1 }
+        let w=whitespace_width(b,start)
+        if w==0 || start+w!=hi { break }
+        hi=start
+    }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+priv const BASE:str="/proxy/network/integration/v1"
+priv fn digit(c:u8)->bool {c>=48&&c<=57}
+priv fn alpha(c:u8)->bool {(c>=65&&c<=90)||(c>=97&&c<=122)}
+priv fn valid_id(s:str)->bool {let b:[u8]=s;if b.len()==0||b.len()>128||s.contains(".."){return false};for c in b{if !(alpha(c)||digit(c)||member_byte(c,[95,46,58,45])){return false}};true}
+priv fn member_byte(c:u8,v:[u8])->bool {for x in v{if c==x{return true}};false}
+priv fn valid_site(s:str)->bool{let b:[u8]=s;if b.len()==0||b.len()>256||s=="."||s==".."{return false};for c in b{if c<32||c==127{return false}};true}
+priv fn encode_segment(s:str)->str{let b:[u8]=s;let hex:[u8]="0123456789ABCDEF";let out=std.bytes.Bytes.with_capacity(b.len()*3);for c in b{if alpha(c)||digit(c)||member_byte(c,[45,95,46,126]){out.push_byte(c)}else{out.push_byte(37);out.push_byte(hex[(c>>4).to_u64()]);out.push_byte(hex[(c&15).to_u64()])}};std.text.from_utf8_lossy(out.view_of())}
+priv fn start(a:str,b:str)->bool{let x:[u8]=a;let y:[u8]=b;if y.len()>x.len(){return false};for i in 0..y.len(){if x[i]!=y[i]{return false}};true}
+priv fn joined(a:str,b:str)->str{let o:str=a.clone();if o.len()>0{o.push(".")};o.push(b);o}
+priv fn direct_or_child(path:str,page:bool)->u8{
+    let fields:[str]=["id","name","model","macAddress","ipAddress","state","firmwareVersion","firmwareUpdatable","supported","features","interfaces","adoptedAt","provisionedAt","configurationId","features.accessPoint","features.switching","features.switching.lags.id","features.switching.lags.portIdxs","features.switching.lags.metadata.origin","features.switching.lags.metadata.source","interfaces.ports.idx","interfaces.ports.state","interfaces.ports.connector","interfaces.ports.speedMbps","interfaces.ports.maxSpeedMbps","interfaces.ports.poe.enabled","interfaces.ports.poe.state","interfaces.ports.poe.standard","interfaces.ports.poe.type","interfaces.radios.frequencyGHz","interfaces.radios.channel","interfaces.radios.channelWidthMHz","interfaces.radios.wlanStandard","interfaces.radios.txPowerMode","uplink.deviceId"]
+    if path.len()==0{return 2}
+    let x:str=path.clone()
+    if page{if member(["offset","limit","count","totalCount","total","page","pageSize","page_size","next","previous"],path){return 1};if path=="data"{return 2};if !start(path,"data."){return 0};let b:[u8]=path;x=std.text.from_utf8_lossy(b[5..b.len()])}
+    let direct=member(fields,x);let child:bool=false;let prefix:str=x.clone();prefix.push(".")
+    for field in fields{if start(field,prefix){child=true}}
+    if direct&&child{return 3};if direct{return 1};if child{return 2};0
+}
+priv fn valid_name(s:str)->bool{let b:[u8]=s;if b.len()==0||b.len()>100{return false};for c in b{if !(alpha(c)||digit(c)||c==95||c==45){return false}};true}
+priv struct Part{payload:str,omitted:Vec<str>,present:bool,known:bool,safe:bool}
+priv fn Part.none()->Part{Part{payload:"",omitted:[],present:false,known:false,safe:true}}
+priv fn Part.fence()->Part{Part{payload:"",omitted:[],present:false,known:false,safe:false}}
+priv fn note(mut p:Part,s:str){if !member(p.omitted,s){p.omitted.push(s.clone())}}
+priv fn merge_notes(mut p:Part,sub:Part){for i in 0..sub.omitted.len(){note(mut p,sub.omitted[i])}}
+priv fn pick(v:std.json.Value,schema:str,at:str,page:bool)->Part{
+    let access=direct_or_child(schema,page);if access==0{return Part.none()}
+    let p=Part.none()
+    match v{
+      .Object{keys,values}=>{
+        if keys.len()>0&&access==1{return p};p.payload="{";p.present=true;let count:u64=0
+        for i in 0..keys.len(){let k=keys.get(i);if !valid_name(k){return Part.fence()};let child=pick(values.get(i),joined(schema,k),joined(at,k),page);if !child.safe{return Part.fence()}
+            if child.present{if count>0{p.payload.push(",")};p.payload.push(std.json.encode(k));p.payload.push(":");p.payload.push(child.payload);count=count+1;if child.known{p.known=true};merge_notes(mut p,child)}else{note(mut p,joined(at,k))}}
+        p.payload.push("}");p
+      },
+      .List{items}=>{
+        p.payload="[";p.present=true;let place:str=at.clone();place.push("[]")
+        for i in 0..items.len(){let child=pick(items.get(i),schema,place,page);if !child.safe{return Part.fence()};if !child.present{return Part.none()};if i>0{p.payload.push(",")};p.payload.push(child.payload);if child.known{p.known=true};merge_notes(mut p,child)}
+        if items.len()==0{p.known=true};p.payload.push("]");p
+      },
+      _=>{
+        if !(v is .Null)&&access==2{return p};if !safe_atom(v){return Part.fence()};p.payload=v.encode();p.present=true;p.known=!(v is .Null);p
+      },
+    }
+}
+priv fn call(mut calls:str,path:str){if calls.len()>1{calls.push(",")};let full:str=BASE.clone();full.push(path);calls.push(r#"{"method":"GET","path":"#);calls.push(std.json.encode(full));calls.push("}")}
+priv fn answer(calls:str,a:str)->str{let out:str=r#"{"calls":"#;out.push(calls);out.push(r#"],"answer":"#);out.push(a);out.push("}");out}
+priv fn gateway_ok(v:std.json.Value)->bool{
+    if !allowed(v,["status","body"])||v.len()!=2{return false}
+    let .Some(n)=field(v,"status").as_i64() else{return false};if n<200||n>=300{return false};(field(field(field(v,"body"),"meta"),"rc").as_str() ?? "")!="error"
+}
+priv fn result(v:std.json.Value,calls:str)->str{
+    if !gateway_ok(v){return answer(calls,r#"{"error":"upstream"}"#)}
+    let body=field(v,"body");let p=pick(body,"","",has(body,"data"));if !p.safe{return answer(calls,FENCE)};if !p.present||!p.known{return answer(calls,r#"{"error":"upstream"}"#)}
+    p.omitted.sort();let o:str=r#"{"result":"#;o.push(p.payload);o.push(r#", "omitted":["#);for i in 0..p.omitted.len(){if i>0{o.push(",")};o.push(std.json.encode(p.omitted[i]))};o.push("]}");answer(calls,o)
+}
+priv fn handle(bytes:[u8])->str{
+    if bytes.len()>MAX_LINE{return answer("[",MALFORMED)}
+    let parsed:Option<std.json.Value>=try{std.bytes.validate_utf8(bytes)?;.Some(std.json.decode_value_bytes(bytes,16)?)}catch{std.Malformed{..}=>.None,std.json.Bad{..}=>.None}
+    let .Some(v)=parsed else{return answer("[",MALFORMED)}
+    let calls:str="["
+    if !no_duplicates(v)||!allowed(v,["tool","arguments","fixture"])||v.len()!=3{return answer(calls,BAD)}
+    if (field(v,"tool").as_str() ?? "")!="get_device_details"{return answer(calls,BAD)}
+    let args=field(v,"arguments");if !allowed(args,["device_id","site_id","console_id"])||!field(args,"device_id").is_str(){return answer(calls,BAD)}
+    for key in ["site_id","console_id"]{let x=field(args,key);if !(x is .Null)&&!x.is_str(){return answer(calls,BAD)}}
+    let did=trim_rust(field(args,"device_id").as_str() ?? "");if !valid_id(did){return answer(calls,BAD)}
+    let f=field(v,"fixture");if !allowed(f,["default_site_id","sites","device"])||f.len()!=3{return answer(calls,BAD)}
+    let site:str=trim_rust(field(args,"site_id").as_str() ?? "")
+    if site.len()==0{let def=field(f,"default_site_id");if def.is_str(){site=def.as_str() ?? ""}else if def is .Null{
+        call(mut calls,"/sites");let sr=field(f,"sites");if !gateway_ok(sr){return answer(calls,r#"{"error":"upstream"}"#)}
+        let .List{items}=field(field(sr,"body"),"data") else{return answer(calls,r#"{"error":"not_found"}"#)}
+        if items.len()==0{return answer(calls,r#"{"error":"not_found"}"#)}
+        let id=field(items.get(0),"id");if !id.is_str(){return answer(calls,r#"{"error":"not_found"}"#)};site=id.as_str() ?? ""
+    }else{return answer(calls,BAD)}}
+    if !valid_site(site){return answer(calls,FENCE)}
+    let path:str="/sites/";path.push(encode_segment(site));path.push("/devices/");path.push(encode_segment(did));call(mut calls,path);result(field(f,"device"),calls)
+}
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out(b"\n")?
+}
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk=std.bytes.Bytes.with_capacity(8192)
+    let line=std.bytes.Bytes.with_capacity(MAX_LINE)
+    let overflow: bool=false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            if overflow || line.len()>0 { emit(answer("[",MALFORMED))? }
+            break
+        }
+        for i in 0..chunk.len() {
+            let b=chunk.view_of()[i]
+            if b=='\n' {
+                if overflow { emit(answer("[",MALFORMED))? }
+                else { emit(handle(line.view_of()))? }
+                line.clear()
+                overflow=false
+            } else if !overflow {
+                if line.len()==MAX_LINE {
+                    overflow=true
+                    line.clear()
+                } else { line.push_byte(b) }
+            }
+        }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("fixture I/O failed"); 1 } }
+}
+priv fn values_equal(a:std.json.Value,b:std.json.Value)->bool {
+    if a.is_object(){let .Object{keys,values}=a else{return false};if !b.is_object()||keys.len()!=b.len(){return false};for i in 0..keys.len(){if !has(b,keys.get(i))||!values_equal(values.get(i),field(b,keys.get(i))){return false}};return true}
+    if a is .List{items}{let .List{items:other}=b else{return false};if items.len()!=other.len(){return false};for i in 0..items.len(){if !values_equal(items.get(i),other.get(i)){return false}};return true}
+    if a.as_f64() is .Some(x){if b.as_f64() is .Some(y){return x==y};return false};a==b
+}
+priv fn parse_test(s:str)->std.json.Value {let bytes:[u8]=s;try{std.json.decode_value_bytes(bytes,16)?}catch{std.json.Bad{..}=>.Null}}
+priv fn same_json(a:str,b:str)->bool {let x=parse_test(a);let y=parse_test(b);x.is_object()&&y.is_object()&&values_equal(x,y)}
+test "unifi_exact_public_default_site_seed" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_explicit_site_overrides_default" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":" site:demo "},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site%3Ademo/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_explicit_percent_encoding" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev:01","site_id":"Site / #?%"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/Site%20%2F%20%23%3F%25/devices/dev%3A01"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_explicit_utf8_percent_encoding" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":"\u00dc site"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/%C3%9C%20site/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_whitespace_trim_device_and_site" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"\u3000dev-001\u00a0","site_id":"\u3000site-2\u00a0"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-2/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_blank_explicit_uses_default" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":"  "},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_null_site_console_ignored" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":null,"console_id":"ignored-console"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_default_site_not_trimmed_source" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":" site-default ","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/%20site-default%20/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_discovery_first_site_only" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{"data":[{"id":"first-site","name":"Fictional A"},{"id":"second-site"}]}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"},{"method":"GET","path":"/proxy/network/integration/v1/sites/first-site/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_explicit_site_skips_discovery" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":"override"},"fixture":{"default_site_id":null,"sites":{"status":503,"body":{}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/override/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_empty_sites" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{"data":[]}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"not_found"}}"#)
+}
+test "unifi_missing_sites_data" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"not_found"}}"#)
+}
+test "unifi_wrong_sites_data" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{"data":{}}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"not_found"}}"#)
+}
+test "unifi_first_missing_id_not_second" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{"data":[{},{"id":"later"}]}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"not_found"}}"#)
+}
+test "unifi_first_nontext_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{"data":[{"id":1}]}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"not_found"}}"#)
+}
+test "unifi_site_gateway_200_meta_error" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{"meta":{"rc":"error","msg":"fictional-ignored"},"data":[{"id":"site"}]}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"upstream"}}"#)
+}
+test "unifi_site_http_error" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":503,"body":{}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"upstream"}}"#)
+}
+test "unifi_device_gateway_200_meta_error" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"meta":{"rc":"error","msg":"fictional-ignored"},"id":"dev-001"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"error":"upstream"}}"#)
+}
+test "unifi_device_http_404" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":404,"body":{"message":"fixture ignored"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"error":"upstream"}}"#)
+}
+test "unifi_nested_source_allowlist_and_omissions" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch","model":"fictional-model","macAddress":"02:00:00:00:00:01","ipAddress":"192.0.2.10","state":"ONLINE","firmwareVersion":"fixture-1","firmwareUpdatable":false,"supported":true,"adoptedAt":"2026-01-01T00:00:00Z","provisionedAt":null,"configurationId":"configuration-1","features":{"accessPoint":true,"switching":{"lags":[{"id":"lag-1","portIdxs":[1,2],"metadata":{"origin":"USER_DEFINED","source":"fixture","token":"fictional-hidden"},"password":"fictional-hidden"}],"unlisted":"fictional-hidden"},"unknownFeature":"fictional-hidden"},"interfaces":{"ports":[{"idx":0,"state":"UP","connector":"RJ45","speedMbps":0,"maxSpeedMbps":1000,"poe":{"enabled":false,"state":"OFF","standard":"fixture","type":"fixture","secret":"fictional-hidden"},"secret":"fictional-hidden"}],"radios":[{"frequencyGHz":5,"channel":0,"channelWidthMHz":80,"wlanStandard":"fixture","txPowerMode":"fixture","token":"fictional-hidden"}],"unknownInterface":"fictional-hidden"},"uplink":{"deviceId":"uplink-fictional","other":"fictional-hidden"},"privateKey":"fictional-hidden","unknown":"fictional-hidden"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"id":"dev-001","name":"example-switch","model":"fictional-model","macAddress":"02:00:00:00:00:01","ipAddress":"192.0.2.10","state":"ONLINE","firmwareVersion":"fixture-1","firmwareUpdatable":false,"supported":true,"adoptedAt":"2026-01-01T00:00:00Z","provisionedAt":null,"configurationId":"configuration-1","features":{"accessPoint":true,"switching":{"lags":[{"id":"lag-1","portIdxs":[1,2],"metadata":{"origin":"USER_DEFINED","source":"fixture"}}]}},"interfaces":{"ports":[{"idx":0,"state":"UP","connector":"RJ45","speedMbps":0,"maxSpeedMbps":1000,"poe":{"enabled":false,"state":"OFF","standard":"fixture","type":"fixture"}}],"radios":[{"frequencyGHz":5,"channel":0,"channelWidthMHz":80,"wlanStandard":"fixture","txPowerMode":"fixture"}]},"uplink":{"deviceId":"uplink-fictional"}},"omitted":["features.switching.lags[].metadata.token","features.switching.lags[].password","features.switching.unlisted","features.unknownFeature","interfaces.ports[].poe.secret","interfaces.ports[].secret","interfaces.radios[].token","interfaces.unknownInterface","privateKey","unknown","uplink.other"]}}"#)
+}
+test "unifi_paged_projection_and_omissions" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"data":[{"id":"dev-001","name":"example-switch","model":"fictional-model","macAddress":"02:00:00:00:00:01","ipAddress":"192.0.2.10","state":"ONLINE","firmwareVersion":"fixture-1","firmwareUpdatable":false,"supported":true,"adoptedAt":"2026-01-01T00:00:00Z","provisionedAt":null,"configurationId":"configuration-1","features":{"accessPoint":true,"switching":{"lags":[{"id":"lag-1","portIdxs":[1,2],"metadata":{"origin":"USER_DEFINED","source":"fixture","token":"fictional-hidden"},"password":"fictional-hidden"}],"unlisted":"fictional-hidden"},"unknownFeature":"fictional-hidden"},"interfaces":{"ports":[{"idx":0,"state":"UP","connector":"RJ45","speedMbps":0,"maxSpeedMbps":1000,"poe":{"enabled":false,"state":"OFF","standard":"fixture","type":"fixture","secret":"fictional-hidden"},"secret":"fictional-hidden"}],"radios":[{"frequencyGHz":5,"channel":0,"channelWidthMHz":80,"wlanStandard":"fixture","txPowerMode":"fixture","token":"fictional-hidden"}],"unknownInterface":"fictional-hidden"},"uplink":{"deviceId":"uplink-fictional","other":"fictional-hidden"},"privateKey":"fictional-hidden","unknown":"fictional-hidden"},{"id":"other-fixture","extra":0}],"count":2,"offset":0,"limit":20,"totalCount":2,"extra":"fictional-hidden"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"data":[{"id":"dev-001","name":"example-switch","model":"fictional-model","macAddress":"02:00:00:00:00:01","ipAddress":"192.0.2.10","state":"ONLINE","firmwareVersion":"fixture-1","firmwareUpdatable":false,"supported":true,"adoptedAt":"2026-01-01T00:00:00Z","provisionedAt":null,"configurationId":"configuration-1","features":{"accessPoint":true,"switching":{"lags":[{"id":"lag-1","portIdxs":[1,2],"metadata":{"origin":"USER_DEFINED","source":"fixture"}}]}},"interfaces":{"ports":[{"idx":0,"state":"UP","connector":"RJ45","speedMbps":0,"maxSpeedMbps":1000,"poe":{"enabled":false,"state":"OFF","standard":"fixture","type":"fixture"}}],"radios":[{"frequencyGHz":5,"channel":0,"channelWidthMHz":80,"wlanStandard":"fixture","txPowerMode":"fixture"}]},"uplink":{"deviceId":"uplink-fictional"}},{"id":"other-fixture"}],"count":2,"offset":0,"limit":20,"totalCount":2},"omitted":["data[].extra","data[].features.switching.lags[].metadata.token","data[].features.switching.lags[].password","data[].features.switching.unlisted","data[].features.unknownFeature","data[].interfaces.ports[].poe.secret","data[].interfaces.ports[].secret","data[].interfaces.radios[].token","data[].interfaces.unknownInterface","data[].privateKey","data[].unknown","data[].uplink.other","extra"]}}"#)
+}
+test "unifi_bare_list_projection" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":[{"id":"a","extra":0},{"id":"b","extra":1}]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":[{"id":"a"},{"id":"b"}],"omitted":["[].extra"]}}"#)
+}
+test "unifi_valid_empty_list" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":[],"omitted":[]}}"#)
+}
+test "unifi_valid_empty_page" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"data":[],"count":0}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"data":[],"count":0},"omitted":[]}}"#)
+}
+test "unifi_all_unknown_is_error" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"unknown":"fictional-hidden"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"error":"upstream"}}"#)
+}
+test "unifi_known_zero_false_null_and_empty" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"name":"","firmwareUpdatable":false,"supported":null,"interfaces":{"ports":[]},"model":null}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"name":"","firmwareUpdatable":false,"supported":null,"interfaces":{"ports":[]},"model":null},"omitted":[]}}"#)
+}
+test "unifi_nested_nonempty_leaf_omission" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":{"unexpected":"fictional-hidden"},"uplink":{"deviceId":{"nested":"fictional-hidden"}},"features":{"accessPoint":{"secret":"fictional-hidden"}}}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"result":{"id":"dev-001","uplink":{},"features":{}},"omitted":["features.accessPoint","name","uplink.deviceId"]}}"#)
+}
+test "unifi_url_value_fence" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"https://example.invalid/?password=fixture"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/dev-001"}],"answer":{"error":"fixture_scope"}}"#)
+}
+test "unifi_raw_traversal" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"../evil"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_slash" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"x/y"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_backslash" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"x\\y"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_double_dot" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"a..b"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_percent_escape" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev%2F0"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_empty_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":""},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_long_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_control_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"x\u0000"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_unicode_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"\u00fc"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_question_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"a?b"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_max_device_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites/site-default-001/devices/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"answer":{"result":{"id":"dev-001","name":"example-switch"},"omitted":[]}}"#)
+}
+test "unifi_wrong_type_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":0},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_missing_id" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_unknown_arg" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","write":true},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_wrong_type_site" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":1},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_wrong_type_console" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","console_id":false},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_wrong_tool" {
+    let data:[u8]=r#"{"tool":"update_switch_port","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"validation"}}"#)
+}
+test "unifi_site_dot_segment_fixture_fence" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":".."},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"fixture_scope"}}"#)
+}
+test "unifi_site_control_fixture_fence" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":"a\u0001b"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"fixture_scope"}}"#)
+}
+test "unifi_site_length_fixture_fence" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001","site_id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"fixture":{"default_site_id":"site-default-001","sites":null,"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[],"answer":{"error":"fixture_scope"}}"#)
+}
+test "unifi_discovered_empty_id_fixture_fence" {
+    let data:[u8]=r#"{"tool":"get_device_details","arguments":{"device_id":"dev-001"},"fixture":{"default_site_id":null,"sites":{"status":200,"body":{"data":[{"id":""}]}},"device":{"status":200,"body":{"id":"dev-001","name":"example-switch"}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"calls":[{"method":"GET","path":"/proxy/network/integration/v1/sites"}],"answer":{"error":"fixture_scope"}}"#)
+}

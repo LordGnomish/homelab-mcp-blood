@@ -1,0 +1,1 @@
+Package { name: "teslamate_car_fixture", src: ".", entry: "teslamate_car_fixture.main", caps: [.Stdio], test_caps: [] }

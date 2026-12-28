@@ -1,0 +1,249 @@
+namespace ha_state_fixture;
+priv const MAX_LINE: u64 = 65536
+priv const BAD: str = r#"{"error":"validation"}"#
+priv const UP: str = r#"{"error":"upstream","status":502}"#
+priv const FENCE: str = r#"{"error":"fixture_scope"}"#
+priv const MALFORMED: str = r#"{"error":"malformed"}"#
+
+
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+priv fn member(names: [str], key: str) -> bool { for n in names { if n==key { return true } }; false }
+priv fn allowed(v: std.json.Value, names: [str]) -> bool {
+    match v { .Object { keys, .. } => { for i in 0..keys.len() { if !member(names,keys.get(i)) { return false } }; true }, _ => false }
+}
+priv fn no_duplicates(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len()!=values.len() || keys.len()>128 { return false }
+            for i in 0..keys.len() {
+                for j in 0..i { if keys.get(i)==keys.get(j) { return false } }
+                if !no_duplicates(values.get(i)) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if items.len()>512 { return false }
+            for i in 0..items.len() { if !no_duplicates(items.get(i)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+// Deliberate fixture fence: no URL-like strings or complex field values, no raw unknown values.
+priv fn safe_atom(v: std.json.Value) -> bool {
+    if v.is_object() || v is .List { .. } { return false }
+    if v.is_str() {
+        let s: str = v.as_str() ?? ""
+        let bytes: [u8]=s
+        if bytes.len()>1024 { return false }
+        if s.contains("[REDACTED]") { return false }
+        for b in bytes { if b<32 || b==127 || b==63 || b==35 || b==64 { return false } }
+    }
+    true
+}
+priv fn safe_name(s: str) -> bool {
+    let bytes: [u8]=s
+    if bytes.len()==0 || bytes.len()>100 { return false }
+    for b in bytes {
+        if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==95 || b==45 || b==46 || b==91 || b==93) { return false }
+    }
+    true
+}
+priv fn whitespace_width(b: [u8], i: u64) -> u64 {
+    if i>=b.len() { return 0 }
+    let a=b[i]
+    if a==32 || (a>=9 && a<=13) { return 1 }
+    if i+1<b.len() && a==194 && (b[i+1]==133 || b[i+1]==160) { return 2 }
+    if i+2>=b.len() { return 0 }
+    let x=b[i+1]
+    let y=b[i+2]
+    if a==225 && x==154 && y==128 { return 3 }
+    if a==226 && x==128 && ((y>=128 && y<=138) || y==168 || y==169 || y==175) { return 3 }
+    if a==226 && x==129 && y==159 { return 3 }
+    if a==227 && x==128 && y==128 { return 3 }
+    0
+}
+priv fn trim_rust(v: str) -> str {
+    let b: [u8] = v
+    let lo: u64=0
+    let hi=b.len()
+    loop {
+        let w=whitespace_width(b,lo)
+        if w==0 || lo+w>hi { break }
+        lo=lo+w
+    }
+    loop {
+        if hi<=lo { break }
+        let start=hi-1
+        while start>lo && b[start]>=128 && b[start]<=191 { start=start-1 }
+        let w=whitespace_width(b,start)
+        if w==0 || start+w!=hi { break }
+        hi=start
+    }
+    std.text.from_utf8_lossy(b[lo..hi])
+}
+priv fn entity_id(v:str)->bool {
+    let b:[u8]=v;let dot:u64=0;let count:u64=0
+    for i in 0..b.len(){let c=b[i];if c==46 {dot=i;count=count+1}else if !((c>=97 && c<=122)||(c>=48 && c<=57)||c==95){return false}}
+    count==1 && dot>=1 && dot<=64 && b.len()>dot+1 && b.len()-dot-1<=128
+}
+priv fn ascii_lower(c:u8)->u8 {if c>=65 && c<=90 {c+32}else{c}}
+priv fn is_lower(c:u8)->bool{c>=97 && c<=122}
+priv fn is_upper(c:u8)->bool{c>=65 && c<=90}
+priv fn is_digit(c:u8)->bool{c>=48 && c<=57}
+priv fn normalized(s:str)->str {
+    let b:[u8]=s;let out=std.bytes.Bytes.with_capacity(b.len()*2);let prev:u8=95
+    for i in 0..b.len(){let c=b[i];if is_upper(c) && (is_lower(prev)||(is_upper(prev)&&i+1<b.len()&&is_lower(b[i+1]))){out.push_byte(95)}
+        if is_upper(c)||is_lower(c)||is_digit(c){out.push_byte(ascii_lower(c))}else{out.push_byte(95)};prev=c}
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn suffix(a:str,b:str)->bool {let x:[u8]=a;let y:[u8]=b;if y.len()>x.len(){return false};let off=x.len()-y.len();for i in 0..y.len(){if x[off+i]!=y[i]{return false}};true}
+priv fn trim_digits(a:str)->str {let x:[u8]=a;let n=x.len();while n>0 && is_digit(x[n-1]){n=n-1};std.text.from_utf8_lossy(x[0..n])}
+priv fn strip_underscore(a:str)->str {let b:[u8]=a;let lo:u64=0;let hi=b.len();while lo<hi && b[lo]==95{lo=lo+1};while hi>lo && b[hi-1]==95{hi=hi-1};std.text.from_utf8_lossy(b[lo..hi])}
+priv fn safe_lexical(s:str)->bool {let b:[u8]=s;if b.len()>1024{return false};for c in b{if c<32||c>126{return false}};true}
+// ASCII subset of public source regex, expanded to direct suffix/boundary checks. No Unicode name/title support.
+priv fn secret_name(raw:str,in_call:bool)->bool {
+    let w=normalized(raw);let simple=strip_underscore(w)
+    if in_call && simple=="code"{return true}
+    if simple=="code"{return false}
+    let b:[u8]=w;let tokens:Vec<str>=[];let start:u64=0
+    for i in 0..b.len(){if b[i]==95{tokens.push(std.text.from_utf8_lossy(b[start..i]));start=i+1}}
+    tokens.push(std.text.from_utf8_lossy(b[start..b.len()]))
+    let last=trim_digits(tokens[tokens.len()-1]);let before:str=""
+    if tokens.len()>1{before=tokens[tokens.len()-2]}
+    let ordinary=["status","state","error","err","fault","warning","exit","ret","return","response","result","reason","event","type","country","currency","language","region","area","postal","post","zip","bar","qr","source","color","colour","weather","condition","icon","product","trans","uni","en","de"]
+    if (last=="code"||last=="codes")&&member(ordinary,before){return false}
+    for o in ordinary{let c:str=o.clone();c.push("code");let cs:str=c.clone();cs.push("s");if last==c||last==cs{return false}}
+    if last==""&&tokens[tokens.len()-1].len()>0&&(suffix(before,"code")||suffix(before,"codes")){
+        let prior:str="";if tokens.len()>2{prior=tokens[tokens.len()-3]}
+        if (before=="code"||before=="codes")&&member(ordinary,prior){return false}
+        for o in ordinary{let c:str=o.clone();c.push("code");let cs:str=c.clone();cs.push("s");if before==c||before==cs{return false}}
+        return true
+    }
+    if last=="pass"&&member(["low","high","by"],before){return false}
+    if last=="pass"||last=="authorization"||suffix(last,"code")||suffix(last,"codes"){return true}
+    for i in 0..tokens.len(){let t=trim_digits(tokens[i]);let prev:str="";if i>0{prev=tokens[i-1]}
+        if t=="password"&&prev=="no"&&i>1{continue}
+        for sw in ["password","passwords","passwd","passphrase","passphrases","psk","secret","secrets","token","credential","credentials","cookie","cookies","passwort","kennwort","geheimzahl","sifre","sifresi","parola","parolasi","kodu"]{if suffix(t,sw){return true}}
+        if member(["schluessel","schlussel"],t)&&member(["api","netzwerk","wlan"],prev){return true}
+        for q in ["api","netzwerk","wlan"]{let z:str=q.clone();z.push("schluessel");let zz:str=q.clone();zz.push("schlussel");if suffix(t,z)||suffix(t,zz){return true}}
+        for kw in ["access","api","app","auth","encryption","host","license","master","private","public","secret","session","shared","ssh","wg"]{let z:str=kw.clone();z.push("key");if suffix(t,z){return true};if t=="key"&& (suffix(prev,kw)||i>0){return true}}
+        if member(["pwd","passcode","pincode","otp","totp","sessionid","webhookid","webhookurl","accesscode","alarmcode","doorcode","lockcode","securitycode","unlockcode","usercode"],t){return true}
+        if suffix(t,"pin")&&!suffix(t,"spin"){return true}
+        if (t=="code"&&member(["access","alarm","door","lock","security","unlock","user","pin"],prev))||(t=="id"&&member(["session","webhook"],prev))||(t=="url"&&prev=="webhook"){return true}
+    }
+    false
+}
+priv fn has_text(v:std.json.Value)->bool {!(v is .Null)&&!(v.is_str()&&member(["","unknown","unavailable"],v.as_str() ?? ""))}
+priv fn secret_field(k:str,v:std.json.Value)->bool {
+    if v is .Null || v.is_bool() || (v.is_str()&&(v.as_str() ?? "")==""){return false}
+    let b:[u8]=k;(b.len()>=2&&(b[0]==120||b[0]==88)&&b[1]==95)||secret_name(k,false)
+}
+priv fn shape(v:std.json.Value)->u8 {
+    // 0 omitted nested object, 1 representable scalar/list, 2 unsafe lexical fence
+    if v.is_object(){if v.len()==0{return 1};return 0}
+    if v is .List{items,..}{let status:u8=1;for i in 0..items.len(){let r=shape(items.get(i));if r==0{return 0};if r==2{status=2}};return status}
+    if v.is_str(){let s=v.as_str() ?? "";let bytes:[u8]=s;if bytes.len()>1024{return 2};for c in bytes{if c<32||c==127||c==63||c==35||c==64{return 2}}}
+    1
+}
+priv fn known(v:std.json.Value)->bool {
+    match v { .Null=>false,.Object{keys,values}=>{for i in 0..keys.len(){if known(values.get(i)){return true}};false},.List{items}=>{if items.len()==0{return true};for i in 0..items.len(){if known(items.get(i)){return true}};false},_=>true }
+}
+priv struct Part{payload:str,omitted:Vec<str>,known:bool,accepted:bool,redacted:bool}
+priv fn Part.new()->Part {Part{payload:"",omitted:[],known:false,accepted:true,redacted:false}}
+priv fn put(mut p:Part,k:str,v:str,has_value:bool){if p.payload.len()>0{p.payload.push(",")};p.payload.push(std.json.encode(k));p.payload.push(":");p.payload.push(v);if has_value{p.known=true}}
+priv fn remember(mut p:Part,k:str){if !member(p.omitted,k){p.omitted.push(k.clone())}}
+priv fn atom(mut p:Part,k:str,v:std.json.Value,code:bool){
+    if code && has_text(v){put(mut p,k,std.json.encode("[REDACTED]"),true);p.redacted=true;return}
+    if secret_field(k,v){remember(mut p,k);return}
+    let n=shape(v);if n==0{remember(mut p,k);return};if n==2{p.accepted=false;return}
+    put(mut p,k,v.encode(),known(v))
+}
+priv fn section(v:std.json.Value,attrs:bool,code:bool)->Part {
+    let p=Part.new();let .Object{keys,values}=v else{p.accepted=false;return p}
+    for i in 0..keys.len(){let k=keys.get(i);if !safe_name(k){p.accepted=false;return p};let x=values.get(i);
+        if !attrs&&!member(["id","parent_id","user_id"],k){remember(mut p,k);continue}
+        atom(mut p,k,x,attrs&&code&&member(["initial","options"],k));if !p.accepted{return p}}
+    p
+}
+priv fn note(mut p:Part,at:str)->str {
+    if p.omitted.len()==0{return ""};p.omitted.sort();let o:str=at.clone()
+    if at.len()>0{if p.omitted.len()>1{o.push(".{")}else{o.push(".")}}
+    for i in 0..p.omitted.len(){if i>0{if at.len()>0{o.push(",")}else{o.push(", ")}};o.push(p.omitted[i])}
+    if at.len()>0&&p.omitted.len()>1{o.push("}")};o
+}
+priv fn helper_code(id:str,attrs:std.json.Value)->Option<bool>{
+    let b:[u8]=id;let pos:u64=0;while pos<b.len()&&b[pos]!=46{pos=pos+1};if pos==b.len(){return .Some(false)}
+    let d=std.text.from_utf8_lossy(b[0..pos]);let name=std.text.from_utf8_lossy(b[pos+1..b.len()]);let title=field(attrs,"friendly_name").as_str() ?? ""
+    if !member(["input_text","text","input_number","input_select","number","select"],d){return .Some(false)}
+    if !safe_lexical(title){return .None}
+    let doubt:bool=false;if member(["input_text","text"],d){doubt=(field(attrs,"mode").as_str() ?? "")!="text"}else{doubt=!attrs.is_object()}
+    .Some(doubt || secret_name(name,true)||secret_name(title,true))
+}
+priv fn projection(v:std.json.Value,id:str)->str {
+    let .Object{keys,values}=v else{return UP}
+    // Strict research peer binding: do not disclose mismatched fixture entity. Rust source does not enforce this.
+    if has(v,"entity_id")&&(field(v,"entity_id").as_str() ?? "")!=id{return FENCE}
+    let .Some(code)=helper_code(id,field(v,"attributes")) else{return FENCE}
+    let p=Part.new();let ap=Part.new();let cp=Part.new()
+    for i in 0..keys.len(){let k=keys.get(i);let x=values.get(i);if !safe_name(k){return FENCE}
+        if member(["entity_id","state","last_changed","last_updated","last_reported"],k){atom(mut p,k,x,code&&k=="state")}
+        else if k=="attributes"||k=="context"{if x is .Null{put(mut p,k,"null",false)}else if x.is_object(){let sub=section(x,k=="attributes",code);if !sub.accepted{return FENCE};let text:str="{";text.push(sub.payload);text.push("}");put(mut p,k,text,sub.known);if sub.redacted{p.redacted=true};if k=="attributes"{ap=sub}else{cp=sub}}else{remember(mut p,k)}}
+        else{remember(mut p,k)};if !p.accepted{return FENCE}}
+    if !p.known{return UP}
+    let result:str=r#"{"result":{"#;result.push(p.payload);result.push("}")
+    let omitted:str=note(mut p,"");let an=note(mut ap,"attributes");let cn=note(mut cp,"context")
+    let notes:str=omitted;for n in [an,cn]{if n.len()>0{if notes.len()>0{notes.push(", ")};notes.push(n)}}
+    if notes.len()>2000{return FENCE};if notes.len()>0{let msg:str="Not shown, because secret or not on the list of this tool: ";msg.push(notes);result.push(r#", "note":"#);result.push(std.json.encode(msg))}
+    if p.redacted{result.push(r#", "redaction_note":"[REDACTED] stands where a secret was taken out.""#)};result.push("}");result
+}
+priv fn receipt(value:str,id:str)->str {let r:str=r#"{"call":{"method":"GET","path":"#;let path:str="/api/states/";path.push(id);r.push(std.json.encode(path));r.push(r#"},"answer":"#);r.push(value);r.push("}");r}
+priv fn handle(bytes:[u8])->str {
+    if bytes.len()>MAX_LINE{return MALFORMED}
+    let parsed:Option<std.json.Value>=try{std.bytes.validate_utf8(bytes)?;.Some(std.json.decode_value_bytes(bytes,16)?)}catch{std.Malformed{..}=>.None,std.json.Bad{..}=>.None}
+    let .Some(v)=parsed else{return MALFORMED}
+    if !no_duplicates(v)||!allowed(v,["tool","arguments","fixture"])||v.len()!=3{return BAD}
+    if (field(v,"tool").as_str() ?? "")!="get_state"{return BAD}
+    let args=field(v,"arguments");if !allowed(args,["entity_id"])||args.len()!=1||!field(args,"entity_id").is_str(){return BAD}
+    let id=trim_rust(field(args,"entity_id").as_str() ?? "");if !entity_id(id){return BAD}
+    receipt(projection(field(v,"fixture"),id),id)
+}
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out(b"\n")?
+}
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk=std.bytes.Bytes.with_capacity(8192)
+    let line=std.bytes.Bytes.with_capacity(MAX_LINE)
+    let overflow: bool=false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            if overflow || line.len()>0 { emit(MALFORMED)? }
+            break
+        }
+        for i in 0..chunk.len() {
+            let b=chunk.view_of()[i]
+            if b=='\n' {
+                if overflow { emit(MALFORMED)? }
+                else { emit(handle(line.view_of()))? }
+                line.clear()
+                overflow=false
+            } else if !overflow {
+                if line.len()==MAX_LINE {
+                    overflow=true
+                    line.clear()
+                } else { line.push_byte(b) }
+            }
+        }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("fixture I/O failed"); 1 } }
+}
+test "invalid entity no fake call" {assert handle(b"{\"tool\":\"get_state\",\"arguments\":{\"entity_id\":\"light/fixture\"},\"fixture\":{}}") == BAD}
+test "unknown write no fake call" {assert handle(b"{\"tool\":\"call_service\",\"arguments\":{},\"fixture\":{}}") == BAD}
+test "helper code name" {assert secret_name("doorPIN",true);assert !secret_name("status_code",true);assert secret_name("code",true)}
+test "zero known" {let v=try{std.json.decode_value_bytes(b"0",16)?}catch{std.json.Bad{..}=>.Null};assert known(v)}

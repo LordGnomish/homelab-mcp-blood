@@ -1,0 +1,1 @@
+Package { name: "evcc_energy_fixture", src: ".", entry: "evcc_energy_fixture.main", caps: [.Stdio], test_caps: [] }

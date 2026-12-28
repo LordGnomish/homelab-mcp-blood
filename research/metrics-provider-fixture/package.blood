@@ -1,0 +1,1 @@
+Package { name: "metrics_provider", src: ".", entry: "metrics_provider.main", caps: [.Stdio, .Net, .Clock], test_caps: [] }

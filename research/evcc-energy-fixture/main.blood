@@ -1,0 +1,388 @@
+namespace evcc_energy_fixture;
+priv const MAX_LINE:u64=65536
+priv const BAD:str=r#"{"error":"validation"}"#
+priv const UP:str=r#"{"error":"upstream","status":502}"#
+priv const MALFORMED:str=r#"{"error":"malformed"}"#
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn has(v:std.json.Value,key:str)->bool {v.get_view(key) is .Some(_)}
+priv fn member(names: [str], key: str) -> bool { for n in names { if n==key { return true } }; false }
+priv fn allowed(v: std.json.Value, names: [str]) -> bool {
+    match v { .Object { keys, .. } => { for i in 0..keys.len() { if !member(names,keys.get(i)) { return false } }; true }, _ => false }
+}
+priv fn no_duplicates(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len()!=values.len() || keys.len()>128 { return false }
+            for i in 0..keys.len() {
+                for j in 0..i { if keys.get(i)==keys.get(j) { return false } }
+                if !no_duplicates(values.get(i)) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if items.len()>512 { return false }
+            for i in 0..items.len() { if !no_duplicates(items.get(i)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+// Deliberate fixture fence: no URL-like strings or complex field values, no raw unknown values.
+priv fn safe_atom(v: std.json.Value) -> bool {
+    if v.is_object() || v is .List { .. } { return false }
+    if v.is_str() {
+        let s: str = v.as_str() ?? ""
+        let bytes: [u8]=s
+        if bytes.len()>1024 { return false }
+        if s.contains("[REDACTED]") { return false }
+        for b in bytes { if b<32 || b==127 || b==63 || b==35 || b==64 { return false } }
+    }
+    true
+}
+priv fn bool_wire(value:bool)->str { std.json.encode(value) }
+priv fn num_wire(value:f64)->str { std.json.encode(value) }
+priv fn safe_raw(v:std.json.Value)->str { if !safe_atom(v) {return "null"}; v.encode() }
+priv fn numeric(v:std.json.Value)->str { if v.as_f64() is .Some(_) {return v.encode()}; "null" }
+priv fn percentage(v:std.json.Value,max:f64)->str {
+    if v.as_f64() is .Some(n) {if n>=0.0 && n<=max {return v.encode()}}
+    "null"
+}
+priv fn bool_value(v:std.json.Value,legacy:bool)->str {
+    if v.as_bool() is .Some(x) {return bool_wire(x)}
+    if legacy {"false"} else {"null"}
+}
+priv fn raw(v:std.json.Value,key:str,legacy:bool,kind:u32,default_zero:bool)->str {
+    let val=field(v,key)
+    if legacy {
+        if default_zero && !has(v,key) {return "0"}
+        return safe_raw(val)
+    }
+    if kind==1 {return numeric(val)}
+    if kind==2 {return percentage(val,100.0)}
+    if kind==3 {if val.is_str() {return safe_raw(val)};return "null"}
+    if kind==4 {return bool_value(val,false)}
+    "null"
+}
+priv fn pair(mut out:str,key:str,value:str) {
+    if out.len()>1 {out.push(",")}
+    out.push(std.json.encode(key));out.push(":");out.push(value)
+}
+priv fn pv(v:std.json.Value,legacy:bool)->str {
+    if field(v,"pvPower").as_f64() is .Some(n) {return num_wire(n)}
+    let p=field(v,"pv")
+    if p.is_object() {
+        if field(p,"power").as_f64() is .Some(n) {return num_wire(n)}
+    }
+    if p is .List { items } {
+        let sum:f64=0.0
+        let valid:bool=items.len()>0
+        for i in 0..items.len() {
+            if field(items.get(i),"power").as_f64() is .Some(n) {sum=sum+n}
+            else {valid=false}
+        }
+        if legacy || valid {return num_wire(sum)}
+    }
+    if legacy {"0"} else {"null"}
+}
+priv fn grid(v:std.json.Value,legacy:bool)->str {
+    if field(v,"gridPower").as_f64() is .Some(n) {return num_wire(n)}
+    if field(field(v,"grid"),"power").as_f64() is .Some(n) {return num_wire(n)}
+    if legacy {"0"} else {"null"}
+}
+priv fn battery(v:std.json.Value,legacy:bool)->str {
+    let out:str="{"
+    let b=field(v,"battery")
+    let soc=field(v,"batterySoc")
+    let power=field(v,"batteryPower")
+    let capacity=field(v,"batteryCapacity")
+    let configured:str=if legacy {"false"} else {"null"}
+    let ss:str=if legacy {safe_raw(soc)} else {percentage(soc,100.0)}
+    let pp:str=if legacy {safe_raw(power)} else {numeric(power)}
+    let cc:str=if legacy {safe_raw(capacity)} else {numeric(capacity)}
+    if b.is_object() {
+        configured="true"
+        if soc is .Null {ss=if legacy {safe_raw(field(b,"soc"))} else {percentage(field(b,"soc"),100.0)}}
+        if power is .Null {pp=if legacy {safe_raw(field(b,"power"))} else {numeric(field(b,"power"))}}
+        if capacity is .Null {cc=if legacy {safe_raw(field(b,"capacity"))} else {numeric(field(b,"capacity"))}}
+    }
+    if b is .List { items } {
+        configured=bool_wire(items.len()>0)
+        if items.len()>0 {
+            let ps:f64=0.0;let sc:f64=0.0;let count:u64=0
+            let all_p:bool=true;let all_s:bool=true
+            for i in 0..items.len() {
+                let row=items.get(i)
+                if field(row,"power").as_f64() is .Some(n) {ps=ps+n} else {all_p=false}
+                if field(row,"soc").as_f64() is .Some(n) {
+                   sc=sc+n;count=count+1
+                   if n<0.0 || n>100.0 {all_s=false}
+                } else {all_s=false}
+            }
+            pp=if legacy || all_p {num_wire(ps)} else {"null"}
+            if count>0 && (legacy || all_s) {ss=num_wire(std.f64.round(sc/count.to_f64()*10.0)/10.0)}
+            else if !legacy {ss="null"}
+        }
+    }
+    pair(mut out,"configured",configured);pair(mut out,"soc_pct",ss);pair(mut out,"power_w",pp);pair(mut out,"capacity_kwh",cc)
+    pair(mut out,"mode",raw(v,"batteryMode",legacy,3,false))
+    pair(mut out,"priority_soc_pct",raw(v,"prioritySoc",legacy,2,false))
+    pair(mut out,"buffer_soc_pct",raw(v,"bufferSoc",legacy,2,false))
+    pair(mut out,"buffer_start_soc_pct",raw(v,"bufferStartSoc",legacy,2,false))
+    pair(mut out,"discharge_control",raw(v,"batteryDischargeControl",legacy,4,false))
+    pair(mut out,"grid_charge_active",raw(v,"batteryGridChargeActive",legacy,4,false))
+    pair(mut out,"grid_charge_limit",raw(v,"batteryGridChargeLimit",legacy,1,false))
+    out.push("}");out
+}
+priv fn loadpoint(v:std.json.Value,id:u64,legacy:bool)->str {
+    let out:str="{"
+    pair(mut out,"id",std.json.encode(id))
+    pair(mut out,"title",raw(v,"title",legacy,3,false))
+    pair(mut out,"mode",raw(v,"mode",legacy,3,false))
+    pair(mut out,"charge_power_w",raw(v,"chargePower",legacy,1,true))
+    pair(mut out,"connected",bool_value(field(v,"connected"),legacy))
+    pair(mut out,"charging",bool_value(field(v,"charging"),legacy))
+    pair(mut out,"enabled",bool_value(field(v,"enabled"),legacy))
+    pair(mut out,"vehicle_name",vehicle_name(v))
+    pair(mut out,"vehicle_soc_pct",raw(v,"vehicleSoc",legacy,2,false))
+    pair(mut out,"vehicle_range_km",raw(v,"vehicleRange",legacy,1,false))
+    pair(mut out,"limit_soc_pct",raw(v,"limitSoc",legacy,2,false))
+    pair(mut out,"effective_limit_soc_pct",raw(v,"effectiveLimitSoc",legacy,2,false))
+    pair(mut out,"effective_plan_soc_pct",percentage(field(v,"effectivePlanSoc"),100.0))
+    pair(mut out,"limit_energy_kwh",raw(v,"limitEnergy",legacy,1,false))
+    pair(mut out,"charged_energy_wh",raw(v,"chargedEnergy",legacy,1,false))
+    pair(mut out,"min_current_a",raw(v,"minCurrent",legacy,1,false))
+    pair(mut out,"max_current_a",raw(v,"maxCurrent",legacy,1,false))
+    pair(mut out,"phases_configured",raw(v,"phasesConfigured",legacy,1,false))
+    pair(mut out,"phases_active",raw(v,"phasesActive",legacy,1,false))
+    pair(mut out,"plan_active",bool_value(field(v,"planActive"),legacy))
+    pair(mut out,"plan_time",raw(v,"planTime",legacy,3,false))
+    pair(mut out,"plan_soc_pct",raw(v,"planSoc",legacy,2,false))
+    pair(mut out,"smart_cost_active",bool_value(field(v,"smartCostActive"),legacy))
+    pair(mut out,"smart_cost_limit",raw(v,"smartCostLimit",legacy,1,false))
+    out.push("}");out
+}
+priv fn summary(v:std.json.Value,legacy:bool)->str {
+    let out:str="{"
+    pair(mut out,"site_title",raw(v,"siteTitle",legacy,3,false))
+    pair(mut out,"evcc_version",raw(v,"version",legacy,3,false))
+    pair(mut out,"currency",raw(v,"currency",legacy,3,false))
+    pair(mut out,"pv_power_w",pv(v,legacy))
+    pair(mut out,"grid_power_w",grid(v,legacy))
+    pair(mut out,"home_power_w",raw(v,"homePower",legacy,1,true))
+    pair(mut out,"autarky_home_ratio",percentage(field(v,"autarkyHome"),1.0))
+    pair(mut out,"autarky_loadpoints_ratio",percentage(field(v,"autarkyLoadpoints"),1.0))
+    pair(mut out,"green_share_home_pct",raw(v,"greenShareHome",legacy,2,false))
+    pair(mut out,"green_share_loadpoints_pct",raw(v,"greenShareLoadpoints",legacy,2,false))
+    pair(mut out,"battery",battery(v,legacy))
+    pair(mut out,"smart_cost_type",raw(v,"smartCostType",legacy,3,false))
+    pair(mut out,"smart_cost_available",bool_value(field(v,"smartCostAvailable"),legacy))
+    pair(mut out,"tariff_grid",raw(v,"tariffGrid",legacy,1,false))
+    pair(mut out,"tariff_feedin",raw(v,"tariffFeedIn",legacy,1,false))
+    pair(mut out,"tariff_co2",raw(v,"tariffCo2",legacy,1,false))
+    pair(mut out,"loadpoints",loadpoints(v,legacy))
+    out.push("}");out
+}
+priv fn vehicle_name(v:std.json.Value)->str {
+    let n=field(v,"vehicleName")
+    if n.as_str() is .Some(s) {if s.len()>0 {return safe_raw(n)}}
+    "null"
+}
+priv fn loadpoints(v:std.json.Value,legacy:bool)->str {
+    let out:str="["
+    if field(v,"loadpoints") is .List { items } {
+        for i in 0..items.len() {
+            if i>0 {out.push(",")}
+            out.push(loadpoint(items.get(i),i+1,legacy))
+        }
+    }
+    out.push("]");out
+}
+priv fn handle(bytes:[u8])->str {
+    if bytes.len()>MAX_LINE {return MALFORMED}
+    let parsed: Option<std.json.Value> = try { std.bytes.validate_utf8(bytes)?; .Some(std.json.decode_value_bytes(bytes,16)?) } catch { std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+    let .Some(v)=parsed else {return MALFORMED}
+    if !no_duplicates(v) || !allowed(v,["tool","arguments","fixture"]) || v.len()!=3 {return BAD}
+    if (field(v,"tool").as_str() ?? "")!="get_energy_summary" {return BAD}
+    let args=field(v,"arguments")
+    if !args.is_object() || args.len()!=0 {return BAD}
+    let f=field(v,"fixture")
+    if !allowed(f,["method","path","status","response_body"]) || f.len()!=4 {return BAD}
+    if (field(f,"method").as_str() ?? "")!="GET" || (field(f,"path").as_str() ?? "")!="/api/state" {return BAD}
+    if (field(f,"status").as_i64() ?? 0)!=200 {return UP}
+    let body=field(f,"response_body")
+    if !body.is_object() {return UP}
+    let .List { items }=field(body,"loadpoints") else {return UP}
+    for i in 0..items.len() {if !items.get(i).is_object() {return UP}}
+    let out:str=r#"{"legacy":"#
+    out.push(summary(body,true));out.push(r#","canonical":"#);out.push(summary(body,false));out.push(r#","read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+    out
+}
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out(b"\n")?
+}
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk=std.bytes.Bytes.with_capacity(8192)
+    let line=std.bytes.Bytes.with_capacity(MAX_LINE)
+    let overflow: bool=false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            if overflow || line.len()>0 { emit(MALFORMED)? }
+            break
+        }
+        for i in 0..chunk.len() {
+            let b=chunk.view_of()[i]
+            if b=='\n' {
+                if overflow { emit(MALFORMED)? }
+                else { emit(handle(line.view_of()))? }
+                line.clear()
+                overflow=false
+            } else if !overflow {
+                if line.len()==MAX_LINE {
+                    overflow=true
+                    line.clear()
+                } else { line.push_byte(b) }
+            }
+        }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("fixture I/O failed"); 1 } }
+}
+
+// Test-only numeric-value semantic equality; JSON lexical number spelling is not wire parity.
+priv fn values_equal(a:std.json.Value,b:std.json.Value)->bool {
+    if a.is_object() {
+        let .Object { keys, values }=a else {return false}
+        if !b.is_object() || keys.len()!=b.len() {return false}
+        for i in 0..keys.len() {
+            if !has(b,keys.get(i)) || !values_equal(values.get(i),field(b,keys.get(i))) {return false}
+        }
+        return true
+    }
+    if a is .List { items } {
+        let .List { items: other }=b else {return false}
+        if items.len()!=other.len() {return false}
+        for i in 0..items.len() {if !values_equal(items.get(i),other.get(i)) {return false}}
+        return true
+    }
+    if a.as_f64() is .Some(x) {
+        if b.as_f64() is .Some(y) {return x==y}
+        return false
+    }
+    a==b
+}
+priv fn parse_test(s:str)->std.json.Value {
+    let bytes:[u8]=s
+    try {std.json.decode_value_bytes(bytes,16)?} catch {std.json.Bad { .. }=>.Null}
+}
+priv fn same_json(a:str,b:str)->bool {
+    let x=parse_test(a);let y=parse_test(b)
+    x.is_object() && y.is_object() && values_equal(x,y)
+}
+test "energy_exact_public_seed" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"siteTitle":"Example Home","version":"0.200.0","currency":"EUR","pvPower":4200,"gridPower":-1500,"homePower":800,"greenShareHome":100,"greenShareLoadpoints":85,"battery":{"soc":78,"power":-1900,"capacity":10.2},"batteryMode":"normal","prioritySoc":60,"bufferSoc":80,"bufferStartSoc":90,"batteryDischargeControl":true,"batteryGridChargeActive":false,"batteryGridChargeLimit":0.15,"residualPower":100,"smartCostType":"price","smartCostAvailable":true,"tariffGrid":0.28,"tariffFeedIn":0.08,"tariffCo2":180,"vehicles":{"vehicle_1":{"title":"Compact EV","capacity":60}},"loadpoints":[{"title":"Garage Wallbox","mode":"pv","chargePower":3600,"connected":true,"charging":true,"enabled":true,"vehicleName":"vehicle_1","vehicleSoc":64,"vehicleRange":250,"limitSoc":80,"effectiveLimitSoc":80,"limitEnergy":0,"chargedEnergy":12400,"minCurrent":6,"maxCurrent":16,"phasesConfigured":3,"phasesActive":3,"planActive":false,"smartCostActive":false}]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":"Example Home","evcc_version":"0.200.0","currency":"EUR","pv_power_w":4200,"grid_power_w":-1500,"home_power_w":800,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":100,"green_share_loadpoints_pct":85,"battery":{"configured":true,"soc_pct":78,"power_w":-1900,"capacity_kwh":10.2,"mode":"normal","priority_soc_pct":60,"buffer_soc_pct":80,"buffer_start_soc_pct":90,"discharge_control":true,"grid_charge_active":false,"grid_charge_limit":0.15},"smart_cost_type":"price","smart_cost_available":true,"tariff_grid":0.28,"tariff_feedin":0.08,"tariff_co2":180,"loadpoints":[{"id":1,"title":"Garage Wallbox","mode":"pv","charge_power_w":3600,"connected":true,"charging":true,"enabled":true,"vehicle_name":"vehicle_1","vehicle_soc_pct":64,"vehicle_range_km":250,"limit_soc_pct":80,"effective_limit_soc_pct":80,"effective_plan_soc_pct":null,"limit_energy_kwh":0,"charged_energy_wh":12400,"min_current_a":6,"max_current_a":16,"phases_configured":3,"phases_active":3,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null}]},"canonical":{"site_title":"Example Home","evcc_version":"0.200.0","currency":"EUR","pv_power_w":4200,"grid_power_w":-1500,"home_power_w":800,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":100,"green_share_loadpoints_pct":85,"battery":{"configured":true,"soc_pct":78,"power_w":-1900,"capacity_kwh":10.2,"mode":"normal","priority_soc_pct":60,"buffer_soc_pct":80,"buffer_start_soc_pct":90,"discharge_control":true,"grid_charge_active":false,"grid_charge_limit":0.15},"smart_cost_type":"price","smart_cost_available":true,"tariff_grid":0.28,"tariff_feedin":0.08,"tariff_co2":180,"loadpoints":[{"id":1,"title":"Garage Wallbox","mode":"pv","charge_power_w":3600,"connected":true,"charging":true,"enabled":true,"vehicle_name":"vehicle_1","vehicle_soc_pct":64,"vehicle_range_km":250,"limit_soc_pct":80,"effective_limit_soc_pct":80,"effective_plan_soc_pct":null,"limit_energy_kwh":0,"charged_energy_wh":12400,"min_current_a":6,"max_current_a":16,"phases_configured":3,"phases_active":3,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null}]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_missing_metrics" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":false,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":null,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":null,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_two_rows_true_zero_signed_and_goals" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"pvPower":0,"gridPower":0,"homePower":0,"autarkyHome":0,"autarkyLoadpoints":1,"smartCostAvailable":false,"battery":{"power":0,"soc":0},"loadpoints":[{"chargePower":0,"connected":false,"charging":false,"enabled":false,"vehicleSoc":0,"effectivePlanSoc":0,"effectivePlanId":0,"planActive":false,"smartCostActive":false},{"chargePower":-30,"connected":true,"charging":false,"enabled":true,"effectivePlanSoc":100,"effectivePlanId":0,"planActive":false,"smartCostActive":false}]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":0,"autarky_loadpoints_ratio":1,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":0,"power_w":0,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[{"id":1,"title":null,"mode":null,"charge_power_w":0,"connected":false,"charging":false,"enabled":false,"vehicle_name":null,"vehicle_soc_pct":0,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":0,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null},{"id":2,"title":null,"mode":null,"charge_power_w":-30,"connected":true,"charging":false,"enabled":true,"vehicle_name":null,"vehicle_soc_pct":null,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":100,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null}]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":0,"autarky_loadpoints_ratio":1,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":0,"power_w":0,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[{"id":1,"title":null,"mode":null,"charge_power_w":0,"connected":false,"charging":false,"enabled":false,"vehicle_name":null,"vehicle_soc_pct":0,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":0,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null},{"id":2,"title":null,"mode":null,"charge_power_w":-30,"connected":true,"charging":false,"enabled":true,"vehicle_name":null,"vehicle_soc_pct":null,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":100,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null}]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_plan_goal_not_measured_or_ready" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"loadpoints":[{"effectivePlanSoc":55,"effectivePlanId":0}]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":false,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[{"id":1,"title":null,"mode":null,"charge_power_w":0,"connected":false,"charging":false,"enabled":false,"vehicle_name":null,"vehicle_soc_pct":null,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":55,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null}]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":null,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":null,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[{"id":1,"title":null,"mode":null,"charge_power_w":null,"connected":null,"charging":null,"enabled":null,"vehicle_name":null,"vehicle_soc_pct":null,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":55,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":null,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":null,"smart_cost_limit":null}]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_explicit_null_and_invalid_vs_absent" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"homePower":null,"autarkyHome":-1,"autarkyLoadpoints":true,"loadpoints":[{"chargePower":null,"vehicleSoc":"unknown","effectivePlanSoc":101,"connected":null},{"chargePower":"wrong","effectivePlanSoc":"42","charging":1}]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":false,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[{"id":1,"title":null,"mode":null,"charge_power_w":null,"connected":false,"charging":false,"enabled":false,"vehicle_name":null,"vehicle_soc_pct":"unknown","vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":null,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null},{"id":2,"title":null,"mode":null,"charge_power_w":"wrong","connected":false,"charging":false,"enabled":false,"vehicle_name":null,"vehicle_soc_pct":null,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":null,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":false,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":false,"smart_cost_limit":null}]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":null,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":null,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[{"id":1,"title":null,"mode":null,"charge_power_w":null,"connected":null,"charging":null,"enabled":null,"vehicle_name":null,"vehicle_soc_pct":null,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":null,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":null,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":null,"smart_cost_limit":null},{"id":2,"title":null,"mode":null,"charge_power_w":null,"connected":null,"charging":null,"enabled":null,"vehicle_name":null,"vehicle_soc_pct":null,"vehicle_range_km":null,"limit_soc_pct":null,"effective_limit_soc_pct":null,"effective_plan_soc_pct":null,"limit_energy_kwh":null,"charged_energy_wh":null,"min_current_a":null,"max_current_a":null,"phases_configured":null,"phases_active":null,"plan_active":null,"plan_time":null,"plan_soc_pct":null,"smart_cost_active":null,"smart_cost_limit":null}]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_nested_fallback" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"pv":{"power":420.5},"grid":{"power":-25.5},"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":420.5,"grid_power_w":-25.5,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":false,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":420.5,"grid_power_w":-25.5,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":null,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_partial_aggregates_not_canonical" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"pv":[{"power":120},{}],"battery":[{"power":-50,"soc":85},{}],"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":120,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":85,"power_w":-50,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":null,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_complete_battery_sum_and_rounded_average" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"batteryCapacity":10,"battery":[{"power":100,"soc":60.1},{"power":-100,"soc":60.1}],"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":60.1,"power_w":0,"capacity_kwh":10,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":null,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":60.1,"power_w":0,"capacity_kwh":10,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_empty_arrays" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"pv":[],"battery":[],"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":false,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":null,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":false,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_battery_top_level_precedence" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"batterySoc":77,"batteryPower":0,"batteryCapacity":10,"battery":{"soc":1,"power":2,"capacity":3},"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":77,"power_w":0,"capacity_kwh":10,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":null,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":true,"soc_pct":77,"power_w":0,"capacity_kwh":10,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_explicit_pv_zero_over_nested" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"pvPower":0,"pv":[{"power":100}],"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"legacy":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":0,"home_power_w":0,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":false,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":false,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"canonical":{"site_title":null,"evcc_version":null,"currency":null,"pv_power_w":0,"grid_power_w":null,"home_power_w":null,"autarky_home_ratio":null,"autarky_loadpoints_ratio":null,"green_share_home_pct":null,"green_share_loadpoints_pct":null,"battery":{"configured":null,"soc_pct":null,"power_w":null,"capacity_kwh":null,"mode":null,"priority_soc_pct":null,"buffer_soc_pct":null,"buffer_start_soc_pct":null,"discharge_control":null,"grid_charge_active":null,"grid_charge_limit":null},"smart_cost_type":null,"smart_cost_available":null,"tariff_grid":null,"tariff_feedin":null,"tariff_co2":null,"loadpoints":[]},"read_only":true,"synthetic":true,"write_calls":0,"trusted":false}"#)
+}
+test "energy_missing_loadpoints" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"upstream","status":502}"#)
+}
+test "energy_null_loadpoints" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"loadpoints":null}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"upstream","status":502}"#)
+}
+test "energy_wrong_loadpoints" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"loadpoints":{}}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"upstream","status":502}"#)
+}
+test "energy_bad_row" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"loadpoints":[3]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"upstream","status":502}"#)
+}
+test "energy_wrong_body" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":[]}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"upstream","status":502}"#)
+}
+test "energy_bad_status" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":503,"response_body":{"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"upstream","status":502}"#)
+}
+test "energy_wrong_method" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"PUT","path":"/api/state","status":200,"response_body":{"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"validation"}"#)
+}
+test "energy_wrong_path" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{},"fixture":{"method":"GET","path":"/api/other","status":200,"response_body":{"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"validation"}"#)
+}
+test "energy_wrong_tool" {
+    let data:[u8]=r#"{"tool":"set_mode","arguments":{},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"validation"}"#)
+}
+test "energy_extra_args" {
+    let data:[u8]=r#"{"tool":"get_energy_summary","arguments":{"mode":"now"},"fixture":{"method":"GET","path":"/api/state","status":200,"response_body":{"loadpoints":[]}}}"#
+    let r=handle(data)
+    assert same_json(r,r#"{"error":"validation"}"#)
+}

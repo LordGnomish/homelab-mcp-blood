@@ -1,0 +1,512 @@
+name: Blood research native
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, 'prototype-blood-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: blood-native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [compiler-smoke, application-native, stdio-fixture-native, metrics-fixture-native, proxmox-fixture-native, http-admission-fixture-native, adguard-fixture-native, metrics-provider-fixture-native, modern-metric-fixture-native, ha-state-fixture-native, evcc-energy-fixture-native, teslamate-car-fixture-native, unifi-device-fixture-native]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pinned compiler and native test gate
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          BLOOD_TOOLCHAIN: local
+          NO_COLOR: '1'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          tmp=$(mktemp -d "$RUNNER_TEMP/blood.XXXXXX")
+          export BLOOD_CACHE_DIR="$tmp/cache"
+          export BLOOD_CC=$(command -v clang)
+          test -x "$BLOOD_CC"
+          version=$("$BLOOD_CC" -dumpversion)
+          test "${version%%.*}" -ge 16
+          evidence="$RUNNER_TEMP/blood-evidence"
+          mkdir -p "$tmp/toolchain" "$evidence"
+          file="$tmp/blood-0.0.23-linux-x86_64.tar.gz"
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --max-time 180 --output "$file" https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          printf '%s  %s\n' 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a "$file" | sha256sum --check | tee "$evidence/archive-check.txt"
+          tar --extract --gzip --file "$file" --directory "$tmp/toolchain" --no-same-owner --no-same-permissions
+          blood="$tmp/toolchain/blood"
+          test -x "$blood"
+          {
+            git rev-parse HEAD
+            uname -m
+            ldd --version | sed -n '1p'
+            "$BLOOD_CC" --version
+            "$blood" --version
+            sha256sum "$blood"
+          } | tee "$evidence/identity.txt"
+          if [ "$LANE" = compiler-smoke ]; then
+            cd "$tmp"
+            "$blood" new smoke
+            cd smoke
+            expected=1
+          elif [ "$LANE" = stdio-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/stdio-fixture"
+            test -f package.blood && test -f main.blood && test -f stdio_conformance.py && test -f interactive_edges.py
+            "$blood" pkg lock
+            expected=4
+          elif [ "$LANE" = metrics-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/metrics-fixture"
+            test -f package.blood && test -f main.blood && test -f conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=5
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/metrics-test-discovery.txt"
+            python3 - "$evidence/metrics-test-discovery.txt" <<'PY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^metrics_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['Rust whitespace parity','missing list not empty','prefix bytes','projection preserves order and skips nonstrings','unknown field denied']
+          if names!=expected or not re.search(r'(?m)^ok listed=5 picked=5 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'metrics fixture discovery mismatch: {names!r}')
+          PY
+          elif [ "$LANE" = proxmox-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/proxmox-fixture"
+            test -f package.blood && test -f main.blood && test -f conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=8
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/proxmox-test-discovery.txt"
+            python3 - "$evidence/proxmox-test-discovery.txt" <<'PY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^proxmox_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['URL redaction unsupported fails closed','cluster projections and note groups','empty nodes','known fields include false zero and empty strings','no known data fails','nodes projection and omission','unexpected argument rejected','unknown tools']
+          if names!=expected or not re.search(r'(?m)^ok listed=8 picked=8 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'proxmox fixture discovery mismatch: {names!r}')
+          PY
+          elif [ "$LANE" = http-admission-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/http-admission-fixture"
+            test -f package.blood && test -f main.blood && test -f wire-admission-cases.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=89
+            printf '%s  %s\n' 9fd2c8beb656eeca07db3e606e30647be5b78117dd0570a9c85bb95c5f52f880 wire-admission-cases.json | sha256sum --check | tee "$evidence/http-admission-contract-check.txt"
+            sha256sum main.blood package.blood wire-admission-cases.json README.md | tee "$evidence/http-admission-fixture-sha256.txt"
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/http-admission-test-discovery.txt"
+            python3 - "$evidence/http-admission-test-discovery.txt" <<'PY'
+          import json,pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          contract=json.loads(pathlib.Path("wire-admission-cases.json").read_text())
+          names=re.findall(r'(?m)^mcp_http_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=sorted([c['name'] for c in contract['state_cases']+contract['header_cases']]+['finite trust gate matrix'])
+          if len(expected)!=89 or len(set(expected))!=89 or names!=expected or not re.search(r'(?m)^ok listed=89 picked=89 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'HTTP admission fixture discovery mismatch: {names!r}')
+          PY
+          elif [ "$LANE" = adguard-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/adguard-fixture"
+            test -f package.blood && test -f main.blood && test -f conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=6
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/adguard-test-discovery.txt"
+            python3 - "$evidence/adguard-test-discovery.txt" <<'PY_DISCOVERY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^adguard_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['all unknown fails','empty list','no arbitrary write','rewrite list projection','single object source projection','unsupported nested field']
+          if names!=expected or not re.search(r'(?m)^ok listed=6 picked=6 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'adguard fixture discovery mismatch: {names!r}')
+          PY_DISCOVERY
+          elif [ "$LANE" = metrics-provider-fixture-native ]; then
+            cd "$GITHUB_WORKSPACE/research/metrics-provider-fixture"
+            test -f package.blood && test -f main.blood && test -f provider_conformance.py && test -f public-tool-contract.json && test -f README.md
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=4
+            cmp public-tool-contract.json "$GITHUB_WORKSPACE/research/metrics-fixture/public-tool-contract.json"
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/metrics-provider-test-discovery.txt"
+            python3 - "$evidence/metrics-provider-test-discovery.txt" <<'PY_PROVIDER_DISCOVERY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^metrics_provider\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['provider duplicate length denied','provider redirect denied','provider valid exact envelope','typed argument range']
+          if names!=expected or not re.search(r'(?m)^ok listed=4 picked=4 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'metrics provider fixture discovery mismatch: {names!r}')
+          PY_PROVIDER_DISCOVERY
+          elif [ "$LANE" = modern-metric-fixture-native ]; then
+            src="$GITHUB_WORKSPACE/research/modern-metric-fixture"
+            cd "$src"
+            sha256sum --check SHA256SUMS | tee "$evidence/modern-metric-source-check.txt"
+            work="$tmp/modern-metric-fixture"
+            mkdir -p "$work/schemas" "$work/upstream-schema"
+            cp main.blood package.blood process_conformance.py extra_checks.py requirements.lock "$work/"
+            cp schemas/metric-catalog-1.0.schema.json "$work/schemas/"
+            cd "$work"
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=3
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/modern-metric-test-discovery.txt"
+            python3 - "$evidence/modern-metric-test-discovery.txt" <<'PY_MODERN_DISCOVERY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^modern_metric\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['duplicate fails','malformed fails','untracked notification']
+          if names!=expected or not re.search(r'(?m)^ok listed=3 picked=3 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'modern metric fixture discovery mismatch: {names!r}')
+          PY_MODERN_DISCOVERY
+          elif [ "$LANE" = ha-state-fixture-native ]; then
+            src="$GITHUB_WORKSPACE/research/ha-state-fixture"
+            cd "$src"
+            sha256sum --check SHA256SUMS | tee "$evidence/ha-state-source-check.txt"
+            work="$tmp/ha-state-fixture"
+            mkdir -p "$work"
+            cp main.blood package.blood conformance.py framing_edges.py public-tool-contract.json "$work/"
+            cd "$work"
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=4
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/ha-state-test-discovery.txt"
+            python3 - "$evidence/ha-state-test-discovery.txt" <<'PY_HA_DISCOVERY'
+          import pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^ha_state_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=['helper code name','invalid entity no fake call','unknown write no fake call','zero known']
+          if names!=expected or not re.search(r'(?m)^ok listed=4 picked=4 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'HA state fixture discovery mismatch: {names!r}')
+          PY_HA_DISCOVERY
+          elif [ "$LANE" = evcc-energy-fixture-native ]; then
+            src="$GITHUB_WORKSPACE/research/evcc-energy-fixture"
+            cd "$src"
+            sha256sum --check SHA256SUMS | tee "$evidence/evcc-energy-source-check.txt"
+            work="$tmp/evcc-energy-fixture"
+            mkdir -p "$work"
+            cp main.blood package.blood conformance.py process_gate.py public-source-seed.json shared-vectors.json "$work/"
+            cd "$work"
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=21
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/evcc-energy-test-discovery.txt"
+            python3 - "$evidence/evcc-energy-test-discovery.txt" <<'PY_EVCC_DISCOVERY'
+          import json,pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^evcc_energy_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=sorted('energy_'+r['name'] for r in json.loads(pathlib.Path('shared-vectors.json').read_text()))
+          if len(expected)!=21 or len(set(expected))!=21 or names!=expected or not re.search(r'(?m)^ok listed=21 picked=21 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'evcc energy fixture discovery mismatch: {names!r}')
+          PY_EVCC_DISCOVERY
+          elif [ "$LANE" = teslamate-car-fixture-native ]; then
+            src="$GITHUB_WORKSPACE/research/teslamate-car-fixture"
+            cd "$src"
+            sha256sum --check SHA256SUMS | tee "$evidence/teslamate-car-source-check.txt"
+            work="$tmp/teslamate-car-fixture"
+            mkdir -p "$work"
+            cp main.blood package.blood conformance.py framing_edges.py public-source-answer.json public-tool-contract.json shared-vectors.json "$work/"
+            cd "$work"
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=29
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/teslamate-car-test-discovery.txt"
+            python3 - "$evidence/teslamate-car-test-discovery.txt" <<'PY_TESLAMATE_DISCOVERY'
+          import json,pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^teslamate_car_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=sorted('car_'+r['name'] for r in json.loads(pathlib.Path('shared-vectors.json').read_text()))
+          if len(expected)!=29 or len(set(expected))!=29 or names!=expected or not re.search(r'(?m)^ok listed=29 picked=29 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'TeslaMate car fixture discovery mismatch: {names!r}')
+          PY_TESLAMATE_DISCOVERY
+          elif [ "$LANE" = unifi-device-fixture-native ]; then
+            src="$GITHUB_WORKSPACE/research/unifi-device-fixture"
+            cd "$src"
+            sha256sum --check SHA256SUMS | tee "$evidence/unifi-device-source-check.txt"
+            work="$tmp/unifi-device-fixture"
+            mkdir -p "$work"
+            cp main.blood package.blood conformance.py framing_edges.py public-source-seed.json public-tool-contract.json shared-vectors.json "$work/"
+            cd "$work"
+            "$blood" pkg lock
+            export BLOOD_NO_VERDICT_CACHE=1
+            expected=49
+            "$blood" test main.blood --list 2>&1 | tee "$evidence/unifi-device-test-discovery.txt"
+            python3 - "$evidence/unifi-device-test-discovery.txt" <<'PY_UNIFI_DISCOVERY'
+          import json,pathlib,re,sys
+          data=pathlib.Path(sys.argv[1]).read_text()
+          names=re.findall(r'(?m)^unifi_device_fixture\.(.+) \(depth 0, Direct\) native$',data)
+          expected=sorted('unifi_'+r['name'] for r in json.loads(pathlib.Path('shared-vectors.json').read_text()))
+          if len(expected)!=49 or len(set(expected))!=49 or names!=expected or not re.search(r'(?m)^ok listed=49 picked=49 executed=0 passed=0 failed=0 skipped=0 refused=0\s*$',data):
+              raise SystemExit(f'UniFi device fixture discovery mismatch: {names!r}')
+          PY_UNIFI_DISCOVERY
+          else
+            cd "$GITHUB_WORKSPACE"
+            test -f package.blood && test -f main.blood && test -f expected-native-tests.txt
+            "$blood" pkg lock
+            expected=$(cat expected-native-tests.txt)
+            [[ "$expected" =~ ^[1-9][0-9]*$ ]]
+          fi
+          "$blood" check 2>&1 | tee "$evidence/check.txt"
+          "$blood" lint 2>&1 | tee "$evidence/lint.txt"
+          "$blood" test main.blood --engine native 2>&1 | tee "$evidence/native-tests.txt"
+          python3 - "$evidence/native-tests.txt" "$expected" <<'PY'
+          import pathlib,re,sys
+          rows=re.findall(r'(?m)^ok listed=(\d+) picked=(\d+) executed=(\d+) passed=(\d+) failed=(\d+) skipped=(\d+) refused=(\d+)\s*$',pathlib.Path(sys.argv[1]).read_text())
+          expected=int(sys.argv[2])
+          if len(rows)!=1 or tuple(map(int,rows[0]))!=(0,expected,expected,expected,0,0,0):
+              raise SystemExit(f'native run count mismatch: {rows}, expected={expected}; listed=0 in execution mode')
+          print(f'Expected/picked/executed/passed: {expected}; failed/skipped/refused: 0')
+          PY
+          if [ "$LANE" = stdio-fixture-native ]; then
+            exe="$tmp/stdio-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            sha256sum main.blood package.blood stdio_conformance.py interactive_edges.py "$exe" | tee "$evidence/fixture-sha256.txt"
+            timeout 30s python3 -I stdio_conformance.py "$exe" | tee "$evidence/stdio-conformance.txt"
+            grep -Fxq "18 wire responses; 2 silent notifications" "$evidence/stdio-conformance.txt"
+            timeout 30s python3 -I interactive_edges.py "$exe" | tee "$evidence/stdio-interactive.txt"
+            grep -Fxq "277 additional wire assertions passed (includes 256 bounded ID responses)" "$evidence/stdio-interactive.txt"
+          elif [ "$LANE" = metrics-fixture-native ]; then
+            exe="$tmp/metrics-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/metrics-fixture-sha256.txt"
+            timeout 30s python3 -I conformance.py "$exe" | tee "$evidence/metrics-conformance.json"
+            python3 - "$evidence/metrics-conformance.json" <<'PY'
+          import json,pathlib,sys
+          result=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if result != {'total':118,'pass':118,'failures':[]}:
+              raise SystemExit(f'metrics conformance gate mismatch: {result!r}')
+          PY
+          elif [ "$LANE" = proxmox-fixture-native ]; then
+            exe="$tmp/proxmox-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/proxmox-fixture-sha256.txt"
+            timeout 30s python3 -I conformance.py "$exe" | tee "$evidence/proxmox-conformance.json"
+            python3 - "$evidence/proxmox-conformance.json" <<'PY'
+          import json,pathlib,sys
+          result=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if result != {'total':342,'pass':342,'failures':[]}:
+              raise SystemExit(f'proxmox conformance gate mismatch: {result!r}')
+          PY
+          elif [ "$LANE" = adguard-fixture-native ]; then
+            exe="$tmp/adguard-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/adguard-fixture-sha256.txt"
+            timeout 30s python3 -I conformance.py "$exe" | tee "$evidence/adguard-conformance.json"
+            python3 - "$evidence/adguard-conformance.json" <<'PY_RESULTS'
+          import json,pathlib,sys
+          result=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if result != {'total':236,'pass':236,'failures':[]}:
+              raise SystemExit(f'adguard conformance gate mismatch: {result!r}')
+          PY_RESULTS
+          elif [ "$LANE" = metrics-provider-fixture-native ]; then
+            exe="$tmp/metrics-provider-fixture"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock provider_conformance.py public-tool-contract.json README.md "$exe" | tee "$evidence/metrics-provider-sha256.txt"
+            # Disposable public-runner network namespace, loopback only, no default route.
+            # Drop setup privileges before executing the fixture/harness. Never fall back to host networking.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              ip link set lo up
+              test "$(ip -o link show | wc -l)" -eq 1
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback only; IPv4/IPv6 default routes absent"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 30s python3 -I "$2" "$3"
+            ' _ "$runner_user" "$PWD/provider_conformance.py" "$exe" | tee "$evidence/metrics-provider-conformance.txt"
+            python3 - "$evidence/metrics-provider-conformance.txt" <<'PY_PROVIDER_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=2 or lines[0]!='Disposable test namespace: loopback only; IPv4/IPv6 default routes absent':
+              raise SystemExit('metrics provider isolation evidence missing')
+          result=json.loads(lines[1])
+          if result != {'total':148,'pass':148,'provider_get_requests':112,'expected_provider_get_requests':112,'failures':[]}:
+              raise SystemExit(f'metrics provider conformance gate mismatch: {result!r}')
+          PY_PROVIDER_RESULTS
+          elif [ "$LANE" = modern-metric-fixture-native ]; then
+            exe="$PWD/modern-blood"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock process_conformance.py extra_checks.py requirements.lock schemas/metric-catalog-1.0.schema.json "$exe" | tee "$evidence/modern-metric-build-sha256.txt"
+            upstream=b1d8a2dd799a7a23f3d86f7d4bd932cc6a17dd81
+            base="https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/$upstream"
+            curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --max-time 120 --output upstream-schema/official-schema.json "$base/schema/2026-07-28/schema.json"
+            curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --max-time 120 --output upstream-schema/LICENSE "$base/LICENSE"
+            {
+              printf '%s\n' "$upstream"
+              test "$(git hash-object upstream-schema/official-schema.json)" = 8a01abf6dc71251bc156a35a57050dc90e296cd7
+              test "$(git hash-object upstream-schema/LICENSE)" = 4a93985763241755401a10678395303de4e720ba
+              printf '%s  %s\n' 5f1f428cc8902fd3c3ecacf35dba3c1befe968a37767cc5e25d035764981f039 upstream-schema/official-schema.json 0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a upstream-schema/LICENSE | sha256sum --check
+              grep -Fq 'All new code and specification contributions to the project are licensed under Apache-2.0.' upstream-schema/LICENSE
+              printf '%s\n' 'MCP 2026-07-28 pinned public schema and license provenance verified; upstream files not published'
+            } | tee "$evidence/modern-metric-oracle-check.txt"
+            /usr/bin/python3 -c 'import sys; assert sys.implementation.name=="cpython" and sys.version_info[:2]==(3,14),sys.version'
+            /usr/bin/python3 -m venv "$tmp/validator"
+            py="$tmp/validator/bin/python"
+            "$py" -m pip --isolated --disable-pip-version-check install --index-url https://pypi.org/simple --no-cache-dir --require-hashes --only-binary=:all: -r requirements.lock
+            "$py" -m pip --isolated --disable-pip-version-check check
+            "$py" -m pip --isolated --disable-pip-version-check freeze | tee "$evidence/modern-metric-validator.txt"
+            # Disposable network namespace: only down loopback, no default routes.
+            # No credentials or host-network fallback, even if namespace setup fails.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              test "$(ip -o link show | wc -l)" -eq 1
+              ip -o link show lo | grep -Eq "state DOWN"
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback down; IPv4/IPv6 default routes absent"
+              runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 30s "$2" -I "$3/process_conformance.py"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 30s "$2" -I "$3/extra_checks.py"
+            ' _ "$runner_user" "$py" "$PWD" | tee "$evidence/modern-metric-conformance.txt"
+            python3 - "$evidence/modern-metric-conformance.txt" <<'PY_MODERN_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=3 or lines[0]!='Disposable test namespace: loopback down; IPv4/IPv6 default routes absent':
+              raise SystemExit('modern metric isolation evidence missing')
+          expected={'protocol':'2026-07-28','processes':2,'responses':35,'official_response_schema_validations':35,'synthetic_provider_calls':6,'actual_network_calls':0,'failures':[]}
+          if json.loads(lines[1])!=expected or json.loads(lines[2])!={'cli_denials':3,'registry_schema_exact':True,'synthetic_provider_calls':0,'failures':[]}:
+              raise SystemExit('modern metric conformance gate mismatch')
+          PY_MODERN_RESULTS
+          elif [ "$LANE" = ha-state-fixture-native ]; then
+            exe="$tmp/ha-state-fixture-bin"
+            "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock conformance.py framing_edges.py public-tool-contract.json "$exe" | tee "$evidence/ha-state-build-sha256.txt"
+            # Disposable network namespace: only down loopback, no default routes.
+            # No credentials or host-network fallback, even if namespace setup fails.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              test "$(ip -o link show | wc -l)" -eq 1
+              ip -o link show lo | grep -Eq "state DOWN"
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback down; IPv4/IPv6 default routes absent"
+              runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 40s python3 -I "$2/conformance.py" "$3"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 20s python3 -I "$2/framing_edges.py" "$3"
+            ' _ "$runner_user" "$PWD" "$exe" | tee "$evidence/ha-state-conformance.txt"
+            python3 - "$evidence/ha-state-conformance.txt" <<'PY_HA_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=3 or lines[0]!='Disposable test namespace: loopback down; IPv4/IPv6 default routes absent':
+              raise SystemExit('HA state isolation evidence missing')
+          source={'total':826,'pass':826,'validation_no_call':15,'synthetic_get_receipts':811,'failures':[]}
+          framing={'total':11,'pass':11,'invalid_no_receipt':10,'resync_valid_get_receipts':1,'failures':[]}
+          if json.loads(lines[1])!=source or json.loads(lines[2])!=framing:
+              raise SystemExit('HA state conformance gate mismatch')
+          PY_HA_RESULTS
+          elif [ "$LANE" = evcc-energy-fixture-native ]; then
+            exe="$tmp/evcc-energy-fixture-bin"
+            timeout --signal=TERM --kill-after=10s 180s "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock conformance.py process_gate.py public-source-seed.json shared-vectors.json "$exe" | tee "$evidence/evcc-energy-build-sha256.txt"
+            # Disposable network namespace: only down loopback, no default routes.
+            # No credentials or host-network fallback, even if namespace setup fails.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              test "$(ip -o link show | wc -l)" -eq 1
+              ip -o link show lo | grep -Eq "state DOWN"
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback down; IPv4/IPv6 default routes absent"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 40s python3 -I "$2/process_gate.py" "$3"
+            ' _ "$runner_user" "$PWD" "$exe" | tee "$evidence/evcc-energy-conformance.txt"
+            python3 - "$evidence/evcc-energy-conformance.txt" <<'PY_EVCC_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=3 or lines[0]!='Disposable test namespace: loopback down; IPv4/IPv6 default routes absent':
+              raise SystemExit('evcc energy isolation evidence missing')
+          source={'total':21,'pass':21,'projections':11,'denials':10,'failures':[]}
+          framing={'framing_total':10,'framing_pass':10,'invalid_frames':9,'resync_projection':1,'failures':[]}
+          if json.loads(lines[1])!=source or json.loads(lines[2])!=framing:
+              raise SystemExit('evcc energy strict process conformance gate mismatch')
+          PY_EVCC_RESULTS
+          elif [ "$LANE" = teslamate-car-fixture-native ]; then
+            exe="$tmp/teslamate-car-fixture-bin"
+            timeout --signal=TERM --kill-after=10s 180s "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock conformance.py framing_edges.py public-source-answer.json public-tool-contract.json shared-vectors.json "$exe" | tee "$evidence/teslamate-car-build-sha256.txt"
+            # Disposable network namespace: only down loopback, no default routes.
+            # No credentials or host-network fallback, even if namespace setup fails.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              test "$(ip -o link show | wc -l)" -eq 1
+              ip -o link show lo | grep -Eq "state DOWN"
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback down; IPv4/IPv6 default routes absent"
+              runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 30s python3 -I "$2/conformance.py" "$3"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 20s python3 -I "$2/framing_edges.py" "$3"
+            ' _ "$runner_user" "$PWD" "$exe" | tee "$evidence/teslamate-car-conformance.txt"
+            python3 - "$evidence/teslamate-car-conformance.txt" <<'PY_TESLAMATE_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=3 or lines[0]!='Disposable test namespace: loopback down; IPv4/IPv6 default routes absent':
+              raise SystemExit('TeslaMate car isolation evidence missing')
+          source={'total':29,'pass':29,'full_projections':12,'denials':17,'failures':[]}
+          framing={'framing_total':10,'framing_pass':10,'invalid_frames':9,'resync_projection':1,'failures':[]}
+          if json.loads(lines[1])!=source or json.loads(lines[2])!=framing:
+              raise SystemExit('TeslaMate car strict process conformance gate mismatch')
+          PY_TESLAMATE_RESULTS
+          elif [ "$LANE" = unifi-device-fixture-native ]; then
+            exe="$tmp/unifi-device-fixture-bin"
+            timeout --signal=TERM --kill-after=10s 180s "$blood" build --dev -o "$exe" 2>&1 | tee "$evidence/native-build.txt"
+            test -x "$exe"
+            file "$exe" | tee "$evidence/native-file.txt"
+            grep -Eq 'ELF 64-bit LSB (pie )?executable, x86-64' "$evidence/native-file.txt"
+            sha256sum main.blood package.blood package.lock conformance.py framing_edges.py public-source-seed.json public-tool-contract.json shared-vectors.json "$exe" | tee "$evidence/unifi-device-build-sha256.txt"
+            # Disposable network namespace: only down loopback, no default routes.
+            # No credentials or host-network fallback, even if namespace setup fails.
+            runner_user=$(id -un)
+            sudo --non-interactive unshare --net -- bash -euo pipefail -c '
+              test "$(ip -o link show | wc -l)" -eq 1
+              ip -o link show lo | grep -Eq "state DOWN"
+              test -z "$(ip -4 route show default)"
+              test -z "$(ip -6 route show default)"
+              printf "%s\n" "Disposable test namespace: loopback down; IPv4/IPv6 default routes absent"
+              runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 40s python3 -I "$2/conformance.py" "$3"
+              exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 timeout 20s python3 -I "$2/framing_edges.py" "$3"
+            ' _ "$runner_user" "$PWD" "$exe" | tee "$evidence/unifi-device-conformance.txt"
+            python3 - "$evidence/unifi-device-conformance.txt" <<'PY_UNIFI_RESULTS'
+          import json,pathlib,sys
+          lines=pathlib.Path(sys.argv[1]).read_text().splitlines()
+          if len(lines)!=3 or lines[0]!='Disposable test namespace: loopback down; IPv4/IPv6 default routes absent':
+              raise SystemExit('UniFi device isolation evidence missing')
+          source={'total':49,'pass':49,'full_projections':18,'denials':31,'synthetic_GET_receipts':31,'failures':[]}
+          framing={'framing_total':10,'framing_pass':10,'invalid_frames_no_calls':9,'resync_projection':1,'failures':[]}
+          if json.loads(lines[1])!=source or json.loads(lines[2])!=framing:
+              raise SystemExit('UniFi device strict process conformance gate mismatch')
+          PY_UNIFI_RESULTS
+          fi
+      - name: Preserve research evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: blood-${{ matrix.lane }}-${{ github.sha }}
+          path: ${{ runner.temp }}/blood-evidence/
+          if-no-files-found: warn
+          retention-days: 7

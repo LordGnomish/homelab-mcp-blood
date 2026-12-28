@@ -1,0 +1,13 @@
+# Blood metrics MCP slice — `list_metric_names`
+Source: public `LordGnomish/homelab-mcp-rs`, commit `975519c139b3dd1c315767230f5d208bd7bd2100`:
+- `crates/metrics-mcp/src/tools.rs`: blob `3ba8554159db6f819959022fc237d1ffa567d2a1`
+- `crates/metrics-mcp/src/client.rs`: blob `84338f1df47c45c5b84ca52c4d3c7079fe13aaa6`
+- `crates/mcp-core/src/args.rs`: blob `18e1966bd049ab83c1690aaa9f47282002d71473`
+- `crates/mcp-core/src/validate.rs`: blob `727c0eaa9be8f3fa696abea45389b163077562d8`
+- `crates/mcp-core/src/protocol.rs`: blob `d79a55ead67ac5e234b265474a131eb98e894bbd`
+- `crates/mcp-core/src/project/result.rs`: blob `26f28906de4817f38926593da5aa9d605cf40bb6`
+
+Native Blood research projection, one of seven Rust metrics tools. The public Rust contract's optional prefix and limit (default 100, 1–500), optional null semantics, strict unknown-argument rejection, Rust trimming and 128-byte bound, ASCII controls rejection, case-sensitive prefix filter, order/duplicate preservation, skipping nonstrings, limiting after filter, exact success result count/metrics and missing-list-as-error are modeled. No provider URI, remote connection, HTTP, environment credential reader or write operation is implemented. No real metric names or upstream telemetry are used. This native executable only reads a synthetic newline framed request `{"arguments":{},"fixture":{"status":"success","data":["fixture_name"]}}` from stdin and writes a JSON response. The fixture envelope is **not part of the production MCP tool schema**, must not be exposed as a real MCP tool, and deliberately supports only status/data, max 2048 fixture items, 64 KiB frame, depth 16, strict argument/fixture object keys. Status checks and local error categories are research constraints, not wire/error parity claims with the original Rust service. Full HTTP authentication, optional upstream metadata, Rust error mapping, MCP session/tool discovery and tool registration, all other metrics tools, integration with the existing native transport, and deployment remain unverified.
+
+Tests: `blood test`, `blood build --dev -o metrics-fixture`, `python3 -I conformance.py /absolute/path/metrics-fixture`. The latter runs the actual ELF and compares output against an independent Python reference derived from the exact public source above, not the original Rust binary. Initial native projection passed 117/118 process vectors; one Rust Unicode trim case failed because native Blood trim behaved as ASCII. Native explicit Rust-compatible White_Space table fixes it. Source, native and synthetic process results must not imply live proof. Compiler 0.0.23 (#304e45c1, store vintage #ce5d0f30).
+

@@ -1,0 +1,194 @@
+namespace proxmox_fixture;
+priv const MAX_LINE: u64 = 65536
+priv const BAD: str = r#"{"error":"validation"}"#
+priv const UP: str = r#"{"error":"upstream","status":502}"#
+priv const FENCE: str = r#"{"error":"fixture_scope"}"#
+priv const MALFORMED: str = r#"{"error":"malformed"}"#
+
+
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+priv fn member(names: [str], key: str) -> bool { for n in names { if n==key { return true } }; false }
+priv fn allowed(v: std.json.Value, names: [str]) -> bool {
+    match v { .Object { keys, .. } => { for i in 0..keys.len() { if !member(names,keys.get(i)) { return false } }; true }, _ => false }
+}
+priv fn no_duplicates(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len()!=values.len() || keys.len()>128 { return false }
+            for i in 0..keys.len() {
+                for j in 0..i { if keys.get(i)==keys.get(j) { return false } }
+                if !no_duplicates(values.get(i)) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if items.len()>512 { return false }
+            for i in 0..items.len() { if !no_duplicates(items.get(i)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+// Deliberate fixture fence: no URL-like strings or complex field values, no raw unknown values.
+priv fn safe_atom(v: std.json.Value) -> bool {
+    if v.is_object() || v is .List { .. } { return false }
+    if v.is_str() {
+        let s: str = v.as_str() ?? ""
+        let bytes: [u8]=s
+        if bytes.len()>1024 { return false }
+        if s.contains("[REDACTED]") { return false }
+        for b in bytes { if b<32 || b==127 || b==63 || b==35 || b==64 { return false } }
+    }
+    true
+}
+priv fn safe_name(s: str) -> bool {
+    let bytes: [u8]=s
+    if bytes.len()==0 || bytes.len()>100 { return false }
+    for b in bytes {
+        if !((b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==95 || b==45 || b==46 || b==91 || b==93) { return false }
+    }
+    true
+}
+priv struct Projection { payload: str, omitted: Vec<str>, known: bool, accepted: bool }
+priv fn Projection.empty() -> Projection { Projection { payload:"", omitted:[], known:false, accepted:true } }
+priv fn remember(mut p: Projection, n: str) { if !member(p.omitted,n) { p.omitted.push(n.clone()) } }
+priv fn row(v: std.json.Value, names: [str], mut p: Projection) {
+    let .Object { keys, values }=v else { p.accepted=false; return }
+    let out: str="{"
+    let count: u64=0
+    for i in 0..keys.len() {
+        let k=keys.get(i)
+        let value=values.get(i)
+        if member(names,k) {
+            if !safe_atom(value) { p.accepted=false; return }
+            if count>0 { out.push(",") }
+            out.push(std.json.encode(k));out.push(":");out.push(value.encode())
+            count=count+1
+            if !(value is .Null) { p.known=true }
+        } else {
+            if !safe_name(k) { p.accepted=false; return }
+            remember(mut p,k)
+        }
+    }
+    out.push("}")
+    p.payload.push(out)
+}
+priv fn rows(v: std.json.Value, names: [str]) -> Projection {
+    let p=Projection.empty()
+    let .List { items }=v else { p.accepted=false;return p }
+    p.payload.push("[")
+    for i in 0..items.len() {
+        if i>0 { p.payload.push(",") }
+        row(items.get(i),names,mut p)
+        if !p.accepted { return p }
+    }
+    p.payload.push("]")
+    if items.len()==0 { p.known=true }
+    p
+}
+priv fn unpack(v: std.json.Value) -> std.json.Value { if has(v,"data") { return field(v,"data") }; v.clone() }
+priv fn note(mut p: Projection, at: str) -> str {
+    if p.omitted.len()==0 { return "" }
+    p.omitted.sort()
+    let out: str=at.clone()
+    if at.len()>0 && p.omitted.len()>1 { out.push(".{") }
+    else if at.len()>0 { out.push(".") }
+    for i in 0..p.omitted.len() {
+        if i>0 { if at.len()>0 { out.push(",") } else { out.push(", ") } }
+        out.push(p.omitted[i])
+    }
+    if at.len()>0 && p.omitted.len()>1 { out.push("}") }
+    out
+}
+priv fn success(data: str, note: str) -> str {
+    if note.len()>2000 { return FENCE }
+    let out: str=r#"{"result":"#
+    out.push(data)
+    if note.len()>0 {
+        let s: str="Not shown, because secret or not on the list of this tool: "
+        s.push(note)
+        out.push(r#","note":"#);out.push(std.json.encode(s))
+    }
+    out.push("}"); out
+}
+priv fn nodes(fixture: std.json.Value) -> str {
+    let p=rows(unpack(fixture),["node","status","cpu","maxcpu","mem","maxmem","disk","maxdisk","uptime","level","id","type"])
+    if !p.accepted { return FENCE }
+    if !p.known { return UP }
+    success(p.payload.clone(),note(mut p,"[]"))
+}
+priv fn cluster(fixture: std.json.Value) -> str {
+    if !allowed(fixture,["status","version"]) || fixture.len()!=2 { return BAD }
+    let s=rows(unpack(field(fixture,"status")),["id","name","type","nodes","quorate","version","nodeid","online","ip","level","local"])
+    let v=Projection.empty()
+    row(unpack(field(fixture,"version")),["version","release","repoid"],mut v)
+    if !s.accepted || !v.accepted { return FENCE }
+    if !s.known || !v.known { return UP }
+    let data: str=r#"{"status":"#
+    data.push(s.payload);data.push(r#","version":"#);data.push(v.payload);data.push("}")
+    let notes=note(mut s,"status[]")
+    let n=note(mut v,"version")
+    if n.len()>0 { if notes.len()>0 { notes.push(", ") };notes.push(n) }
+    success(data,notes)
+}
+priv fn handle(bytes: [u8]) -> str {
+    if bytes.len()>MAX_LINE { return MALFORMED }
+    let parsed: Option<std.json.Value> = try { std.bytes.validate_utf8(bytes)?; .Some(std.json.decode_value_bytes(bytes,16)?) } catch { std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+    let .Some(v)=parsed else { return MALFORMED }
+    if !no_duplicates(v) || !allowed(v,["tool","arguments","fixture"]) || v.len()!=3 { return BAD }
+    let args=field(v,"arguments")
+    if !args.is_object() || args.len()!=0 { return BAD }
+    let tool=field(v,"tool").as_str() ?? ""
+    if tool=="proxmox_list_nodes" { return nodes(field(v,"fixture")) }
+    if tool=="proxmox_get_cluster_status" { return cluster(field(v,"fixture")) }
+    BAD
+}
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out(b"\n")?
+}
+priv fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk=std.bytes.Bytes.with_capacity(8192)
+    let line=std.bytes.Bytes.with_capacity(MAX_LINE)
+    let overflow: bool=false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            if overflow || line.len()>0 { emit(MALFORMED)? }
+            break
+        }
+        for i in 0..chunk.len() {
+            let b=chunk.view_of()[i]
+            if b=='\n' {
+                if overflow { emit(MALFORMED)? }
+                else { emit(handle(line.view_of()))? }
+                line.clear()
+                overflow=false
+            } else if !overflow {
+                if line.len()==MAX_LINE {
+                    overflow=true
+                    line.clear()
+                } else { line.push_byte(b) }
+            }
+        }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("fixture I/O failed"); 1 } }
+}
+test "nodes projection and omission" {
+    assert handle(b"{\"tool\":\"proxmox_list_nodes\",\"arguments\":{},\"fixture\":{\"data\":[{\"node\":\"fixture-a\",\"status\":\"online\",\"password\":\"fake\"}]}}") == r#"{"result":[{"node":"fixture-a","status":"online"}],"note":"Not shown, because secret or not on the list of this tool: [].password"}"#
+}
+test "empty nodes" { assert handle(b"{\"tool\":\"proxmox_list_nodes\",\"arguments\":{},\"fixture\":[]}") == r#"{"result":[]}"# }
+test "unknown tools" { assert handle(b"{\"tool\":\"proxmox_delete_vm\",\"arguments\":{},\"fixture\":[]}") == BAD }
+test "cluster projections and note groups" {
+    assert handle(b"{\"tool\":\"proxmox_get_cluster_status\",\"arguments\":{},\"fixture\":{\"status\":{\"data\":[{\"name\":\"fixture\",\"quorate\":1,\"secret\":\"fake\"}]},\"version\":{\"data\":{\"version\":\"9.0.1\",\"extra\":true}}}}") == r#"{"result":{"status":[{"name":"fixture","quorate":1}],"version":{"version":"9.0.1"}},"note":"Not shown, because secret or not on the list of this tool: status[].secret, version.extra"}"#
+}
+test "known fields include false zero and empty strings" {
+    assert handle(b"{\"tool\":\"proxmox_list_nodes\",\"arguments\":{},\"fixture\":[{\"cpu\":0,\"status\":false,\"node\":\"\"}]}") == r#"{"result":[{"cpu":0,"status":false,"node":""}]}"#
+}
+test "no known data fails" { assert handle(b"{\"tool\":\"proxmox_list_nodes\",\"arguments\":{},\"fixture\":[{\"password\":\"fake\",\"node\":null}]}") == UP }
+test "URL redaction unsupported fails closed" { assert handle(b"{\"tool\":\"proxmox_list_nodes\",\"arguments\":{},\"fixture\":[{\"node\":\"https://fake?token=nope\"}]}") == FENCE }
+test "unexpected argument rejected" { assert handle(b"{\"tool\":\"proxmox_list_nodes\",\"arguments\":{\"node\":\"fixture\"},\"fixture\":[]}") == BAD }

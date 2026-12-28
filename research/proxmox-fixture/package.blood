@@ -1,0 +1,1 @@
+Package { name: "proxmox_fixture", src: ".", entry: "proxmox_fixture.main", caps: [.Stdio], test_caps: [] }

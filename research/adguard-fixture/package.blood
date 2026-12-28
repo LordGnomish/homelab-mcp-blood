@@ -1,0 +1,1 @@
+Package { name: "adguard_fixture", src: ".", entry: "adguard_fixture.main", caps: [.Stdio], test_caps: [] }
