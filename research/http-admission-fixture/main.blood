@@ -68,17 +68,20 @@ priv fn wildcard_port(authority: [u8], host: [u8]) -> bool {
     }
     true
 }
+priv fn default_authority_allowed(authority: [u8]) -> bool {
+    wildcard_port(authority,b"localhost") || wildcard_port(authority,b"127.0.0.1") || wildcard_port(authority,b"[::1]")
+}
 pub fn default_host_allowed(raw: str) -> bool {
     let normalized = raw.trim()
     let authority: [u8] = normalized
-    wildcard_port(authority,b"localhost") || wildcard_port(authority,b"127.0.0.1") || wildcard_port(authority,b"[::1]")
+    default_authority_allowed(authority)
 }
 pub fn default_origin_allowed(raw: str) -> bool {
     let normalized = raw.trim()
     let bytes: [u8] = normalized
     if !ascii_prefix(bytes,b"http://") { return false }
     let authority = bytes[7..]
-    wildcard_port(authority,b"localhost") || wildcard_port(authority,b"127.0.0.1") || wildcard_port(authority,b"[::1]")
+    default_authority_allowed(authority)
 }
 // This is an authorization gate, not a credential verifier. Nonempty credential
 // presence and verifier success MUST be supplied by the actual trusted adapter.
